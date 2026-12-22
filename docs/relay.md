@@ -12,7 +12,7 @@
 
 The relay reads only membership certificates, route headers and opaque bytes. It does not parse ADB or inspect forwarded payload. The host test establishes a second independent TLS 1.3 session between bridge and device over the forwarded payload stream.
 
-A registered device may hold one authenticated control connection. The relay acknowledges it with an 8-byte zero word, sends each bridge stream identifier as 8 big-endian bytes, and rejects duplicate control connections. Bridge route requests notify the matching control subscriber when present. Revocation removes the control entry and closes pending and active routes.
+A registered device may hold one authenticated control connection. The relay acknowledges it with ten zero bytes and sends each bridge request as an 8-byte stream identifier, a 2-byte big-endian SPKI length and the bridge's verified membership SPKI pin, and rejects duplicate control connections. Bridge route requests notify the matching control subscriber when present. Revocation removes the control entry and closes pending and active routes.
 
 While serving, the relay polls the registry revision. When it changes, pending legs and active routes whose member pin is no longer allowed are closed, and later connections authenticate against the new allowlist. Propagation is polled rather than an instantaneous lockstep barrier; a connection already in its handshake can briefly complete before the next poll removes it.
 

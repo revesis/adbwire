@@ -245,6 +245,7 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
         device_inner,
         adb_address,
     )
+    .with_authorizer(Arc::new(|_| true))
     .with_handshake_timeout(Duration::from_secs(5));
     let (ready_sender, ready_receiver) = oneshot::channel();
     let device_task = tokio::spawn(device_runtime.run_with_ready(Some(ready_sender)));

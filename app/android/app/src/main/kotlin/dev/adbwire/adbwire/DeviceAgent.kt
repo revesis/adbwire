@@ -14,4 +14,10 @@ internal object DeviceAgent {
     fun isRunning(): Boolean = NativeCore.deviceAgentRunning()
 
     fun lastError(): String = NativeCore.deviceAgentLastError()
+
+    fun pendingApproval(): String? = NativeCore.deviceAgentPendingApproval().takeIf { it.isNotEmpty() }
+
+    fun approveHost(): Boolean = NativeCore.deviceAgentApproveHost()
+
+    fun denyHost(): Boolean = NativeCore.deviceAgentDenyHost()
 }

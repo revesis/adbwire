@@ -12,6 +12,9 @@ internal object NativeCore {
     external fun stopDeviceAgent(): Boolean
     external fun deviceAgentRunning(): Boolean
     external fun deviceAgentLastError(): String
+    external fun deviceAgentPendingApproval(): String
+    external fun deviceAgentApproveHost(): Boolean
+    external fun deviceAgentDenyHost(): Boolean
     external fun startTimer(): Boolean
     external fun timerTicks(): Long
     external fun stopTimer()

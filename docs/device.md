@@ -4,6 +4,8 @@
 
 ## Local endpoint provider
 
+Before opening the inner TLS data stream, DeviceRuntime calls a platform-provided `HostAuthorizer` with the bridge SPKI pin forwarded by the relay. The default authorizer denies; tests opt in explicitly. The Android adapter maps this to a visible approval notification showing the complete SPKI hex with explicit Approve/Deny actions and a 30-second timeout. Denial or timeout closes the route without forwarding ADB bytes.
+
 The runtime calls a platform-provided `LocalProvider` for every stream. The provider must perform fresh local endpoint validation and return a newly connected local socket. The host runtime exposes `new_with_provider`; the default convenience constructor uses a fixed address for tests. The Android adapter exposes `LocalAdbConnector.openLocalAdb(): Int`, which must revalidate a local debugging endpoint and transfer ownership of a connected socket fd (or -1). Rust accepts no arbitrary host/port API for Android and calls the connector for each stream.
 
 ## Control and data flow

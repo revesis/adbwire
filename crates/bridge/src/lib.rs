@@ -386,7 +386,7 @@ impl BridgeRuntime {
             relay_endpoint: Arc::new(relay_endpoint),
             device_endpoint: Arc::new(device_endpoint),
             next_stream: AtomicU64::new(1),
-            handshake_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(45),
         }
     }
 

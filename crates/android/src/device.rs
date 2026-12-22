@@ -1,7 +1,7 @@
 //! Android JNI device agent controller. Production enrollment and UI lifecycle
 //! are not implemented; config and certificates are explicit local development
 //! inputs. The Kotlin connector owns fresh local endpoint validation per stream.
-use adbwire_device::{DeviceRuntime, Error as DeviceError, LocalProvider};
+use adbwire_device::{DeviceRuntime, Error as DeviceError, HostAuthorizer, LocalProvider};
 use adbwire_enroll::{EnrollPayload, enroll};
 use adbwire_identity::Role;
 use adbwire_pki::{UsageKind, make_request};
@@ -23,9 +23,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 use tokio::sync::watch;
 
@@ -36,6 +38,61 @@ const MAX_PIN_BYTES: usize = 4096;
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STATE: LazyLock<Mutex<Option<Running>>> = LazyLock::new(|| Mutex::new(None));
 static LAST_ERROR: LazyLock<Mutex<&'static str>> = LazyLock::new(|| Mutex::new(""));
+
+struct PendingApproval {
+    id: u64,
+    pin_hex: String,
+    reply: mpsc::SyncSender<bool>,
+}
+
+static PENDING_APPROVAL: LazyLock<Mutex<Option<PendingApproval>>> =
+    LazyLock::new(|| Mutex::new(None));
+static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(output, "{byte:02x}").unwrap();
+    }
+    output
+}
+
+struct ApprovalGuard(u64);
+
+impl Drop for ApprovalGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = PENDING_APPROVAL.lock()
+            && pending.as_ref().is_some_and(|value| value.id == self.0)
+        {
+            *pending = None;
+        }
+    }
+}
+
+fn android_authorizer() -> Arc<HostAuthorizer> {
+    Arc::new(|pin: &[u8]| {
+        let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed).max(1);
+        let (reply, receiver) = mpsc::sync_channel(1);
+        {
+            let Ok(mut pending) = PENDING_APPROVAL.lock() else {
+                return false;
+            };
+            if pending.is_some() {
+                return false;
+            }
+            *pending = Some(PendingApproval {
+                id,
+                pin_hex: encode_hex(pin),
+                reply,
+            });
+        }
+        let _guard = ApprovalGuard(id);
+        receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or(false)
+    })
+}
 
 struct Running {
     shutdown: watch::Sender<bool>,
@@ -350,7 +407,8 @@ fn start_agent_inner(
         membership,
         inner,
         jni_provider(connector, vm),
-    );
+    )
+    .with_authorizer(android_authorizer());
     let (shutdown, shutdown_rx) = watch::channel(false);
     RUNNING.store(true, Ordering::SeqCst);
     let thread = std::thread::Builder::new()
@@ -389,6 +447,51 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_startDeviceAgent(
         return 0;
     };
     start_agent(&path, connector, vm).is_ok().into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentPendingApproval(
+    env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    let value = PENDING_APPROVAL
+        .lock()
+        .ok()
+        .and_then(|pending| pending.as_ref().map(|value| value.pin_hex.clone()))
+        .unwrap_or_default();
+    env.new_string(value)
+        .map(|output| output.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentApproveHost(
+    _: JNIEnv,
+    _: JObject,
+) -> jboolean {
+    let pending = PENDING_APPROVAL
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take());
+    match pending {
+        Some(pending) => pending.reply.try_send(true).is_ok().into(),
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentDenyHost(
+    _: JNIEnv,
+    _: JObject,
+) -> jboolean {
+    let pending = PENDING_APPROVAL
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take());
+    match pending {
+        Some(pending) => pending.reply.try_send(false).is_ok().into(),
+        None => 0,
+    }
 }
 
 #[unsafe(no_mangle)]

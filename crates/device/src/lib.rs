@@ -17,6 +17,7 @@ use tokio::{
 };
 
 pub type LocalProvider = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
+pub type HostAuthorizer = dyn Fn(&[u8]) -> bool + Send + Sync;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -34,6 +35,8 @@ pub enum Error {
     Stream,
     #[error("local ADB endpoint is unavailable")]
     Local,
+    #[error("host was not approved")]
+    Denied,
 }
 
 pub struct DeviceRuntime {
@@ -42,6 +45,7 @@ pub struct DeviceRuntime {
     membership_endpoint: Arc<Endpoint>,
     inner_endpoint: Arc<Endpoint>,
     local_provider: Arc<LocalProvider>,
+    authorizer: Arc<HostAuthorizer>,
     handshake_timeout: Duration,
 }
 
@@ -79,8 +83,14 @@ impl DeviceRuntime {
             membership_endpoint: Arc::new(membership_endpoint),
             inner_endpoint: Arc::new(inner_endpoint),
             local_provider,
+            authorizer: Arc::new(|_| false),
             handshake_timeout: Duration::from_secs(5),
         }
+    }
+
+    pub fn with_authorizer(mut self, authorizer: Arc<HostAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
     }
 
     pub fn with_handshake_timeout(mut self, handshake_timeout: Duration) -> Self {
@@ -108,6 +118,7 @@ impl DeviceRuntime {
             membership_endpoint,
             inner_endpoint,
             local_provider,
+            authorizer,
             handshake_timeout,
         } = self;
         let stream = TcpStream::connect(relay_addr).await?;
@@ -121,20 +132,20 @@ impl DeviceRuntime {
         })
         .await
         .map_err(|_| Error::Timeout)??;
-        let mut ack = [0u8; 8];
+        let mut ack = [0u8; 10];
         timeout(handshake_timeout, control.read_exact(&mut ack))
             .await
             .map_err(|_| Error::Timeout)??;
-        if u64::from_be_bytes(ack) != 0 {
+        if u64::from_be_bytes(ack[..8].try_into().unwrap()) != 0 || ack[8..] != [0, 0] {
             return Err(Error::Protocol);
         }
         if let Some(ready) = ready {
             let _ = ready.send(());
         }
         loop {
-            let mut message = [0u8; 8];
+            let mut header = [0u8; 10];
             tokio::select! {
-                result = control.read_exact(&mut message) => {
+                result = control.read_exact(&mut header) => {
                     result?;
                 }
                 changed = shutdown.changed() => {
@@ -144,11 +155,18 @@ impl DeviceRuntime {
                     continue;
                 }
             }
-            let stream_id =
-                StreamId::new(u64::from_be_bytes(message)).map_err(|_| Error::Stream)?;
+            let stream_id = StreamId::new(u64::from_be_bytes(header[..8].try_into().unwrap()))
+                .map_err(|_| Error::Stream)?;
+            let pin_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
+            if pin_len == 0 || pin_len > 4096 {
+                return Err(Error::Protocol);
+            }
+            let mut bridge_pin = vec![0u8; pin_len];
+            control.read_exact(&mut bridge_pin).await?;
             let membership_endpoint = Arc::clone(&membership_endpoint);
             let inner_endpoint = Arc::clone(&inner_endpoint);
             let local_provider = Arc::clone(&local_provider);
+            let authorizer = Arc::clone(&authorizer);
             tokio::spawn(async move {
                 let _ = forward_stream(
                     relay_addr,
@@ -156,7 +174,9 @@ impl DeviceRuntime {
                     membership_endpoint,
                     inner_endpoint,
                     local_provider,
+                    authorizer,
                     stream_id,
+                    bridge_pin,
                     handshake_timeout,
                 )
                 .await;
@@ -165,15 +185,25 @@ impl DeviceRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_stream(
     relay_addr: SocketAddr,
     device_id: DeviceId,
     membership_endpoint: Arc<Endpoint>,
     inner_endpoint: Arc<Endpoint>,
     local_provider: Arc<LocalProvider>,
+    authorizer: Arc<HostAuthorizer>,
     stream_id: StreamId,
+    bridge_pin: Vec<u8>,
     handshake_timeout: Duration,
 ) -> Result<(), Error> {
+    let pin_for_auth = bridge_pin.clone();
+    let approved = tokio::task::spawn_blocking(move || (authorizer)(&pin_for_auth))
+        .await
+        .map_err(|_| Error::Denied)?;
+    if !approved {
+        return Err(Error::Denied);
+    }
     let mut inner = timeout(handshake_timeout, async {
         let stream = TcpStream::connect(relay_addr).await?;
         let mut outer = membership_endpoint.connect_async(stream).await?;
@@ -181,7 +211,9 @@ async fn forward_stream(
             .write_to_async(&mut outer)
             .await?;
         outer.flush().await?;
-        let inner = inner_endpoint.accept_async(outer).await?;
+        let inner = inner_endpoint
+            .accept_async_with_peers(outer, std::slice::from_ref(&bridge_pin))
+            .await?;
         Ok::<_, Error>(inner)
     })
     .await

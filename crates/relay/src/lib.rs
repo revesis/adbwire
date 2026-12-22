@@ -54,7 +54,7 @@ struct ActiveRoute {
 struct ControlEntry {
     id: u64,
     peer_spki: Vec<u8>,
-    sender: mpsc::Sender<StreamId>,
+    sender: mpsc::Sender<(StreamId, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -209,7 +209,7 @@ async fn handle_leg(
     let request = match message {
         WireRequest::Control(device) => {
             membership.admit_control(&peer_spki, device)?;
-            let (sender, mut receiver) = mpsc::channel(64);
+            let (sender, mut receiver) = mpsc::channel::<(StreamId, Vec<u8>)>(64);
             let control_id = {
                 let mut state = state.lock().map_err(|_| Error::State)?;
                 if state.controls.contains_key(&device) {
@@ -227,7 +227,7 @@ async fn handle_leg(
                 );
                 id
             };
-            channel.write_all(&0u64.to_be_bytes()).await?;
+            channel.write_all(&[0u8; 10]).await?;
             channel.flush().await?;
             let state = Arc::clone(&state);
             tokio::spawn(async move {
@@ -241,8 +241,16 @@ async fn handle_leg(
                 loop {
                     tokio::select! {
                         message = receiver.recv() => match message {
-                            Some(stream) => {
-                                if channel.write_all(&stream.get().to_be_bytes()).await.is_err() {
+                            Some((stream, pin)) => {
+                                let Ok(pin_len) = u16::try_from(pin.len()) else {
+                                    break;
+                                };
+                                let mut header = [0u8; 10];
+                                header[..8].copy_from_slice(&stream.get().to_be_bytes());
+                                header[8..].copy_from_slice(&pin_len.to_be_bytes());
+                                if channel.write_all(&header).await.is_err()
+                                    || channel.write_all(&pin).await.is_err()
+                                {
                                     break;
                                 }
                                 if channel.flush().await.is_err() {
@@ -280,7 +288,10 @@ async fn handle_leg(
             }
             if request.kind == PeerKind::Bridge
                 && let Some(control) = state.controls.get(&request.device)
-                && control.sender.try_send(request.stream).is_err()
+                && control
+                    .sender
+                    .try_send((request.stream, peer_spki.clone()))
+                    .is_err()
             {
                 return Err(RouteError::Unavailable.into());
             }
