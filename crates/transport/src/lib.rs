@@ -50,7 +50,7 @@ enum Mode {
 /// SubjectPublicKeyInfo pin, not an alias or a relay-supplied identifier.
 pub struct Endpoint {
     mode: Mode,
-    expected_peer_spki: Vec<u8>,
+    expected_peer_spkis: Vec<Vec<u8>>,
 }
 
 impl Endpoint {
@@ -64,7 +64,31 @@ impl Endpoint {
         server_name: &str,
         expected_peer_spki: &[u8],
     ) -> Result<Self, Error> {
-        if certificate_chain.is_empty() || expected_peer_spki.is_empty() {
+        Self::new_with_peers(
+            role,
+            key_dir,
+            certificate_chain,
+            roots,
+            server_name,
+            vec![expected_peer_spki.to_vec()],
+        )
+    }
+
+    /// Configure one expected peer for a client, or an allowlist of pinned
+    /// peers for a server. The accepted peer's pin is available on the channel.
+    pub fn new_with_peers(
+        role: Role,
+        key_dir: &Path,
+        certificate_chain: Vec<CertificateDer<'static>>,
+        roots: Vec<CertificateDer<'static>>,
+        server_name: &str,
+        expected_peer_spkis: Vec<Vec<u8>>,
+    ) -> Result<Self, Error> {
+        if certificate_chain.is_empty()
+            || expected_peer_spkis.is_empty()
+            || expected_peer_spkis.iter().any(Vec::is_empty)
+            || (matches!(role, Role::Bridge) && expected_peer_spkis.len() != 1)
+        {
             return Err(Error::Configuration);
         }
         let key_der = adbwire_identity::load_pkcs8(key_dir, role)?;
@@ -99,7 +123,7 @@ impl Endpoint {
         };
         Ok(Self {
             mode,
-            expected_peer_spki: expected_peer_spki.to_vec(),
+            expected_peer_spkis,
         })
     }
 
@@ -114,7 +138,7 @@ impl Endpoint {
             return Err(Error::Configuration);
         };
         let connection = ClientConnection::new(config.clone(), server_name.clone())?.into();
-        finish(connection, stream, &self.expected_peer_spki)
+        finish(connection, stream, &self.expected_peer_spkis)
     }
 
     /// Complete mutual authentication and the readiness exchange before
@@ -124,26 +148,27 @@ impl Endpoint {
             return Err(Error::Configuration);
         };
         let connection = ServerConnection::new(config.clone())?.into();
-        finish(connection, stream, &self.expected_peer_spki)
+        finish(connection, stream, &self.expected_peer_spkis)
     }
 }
 
-fn verify_peer(connection: &Connection, expected_spki: &[u8]) -> Result<(), Error> {
+fn verify_peer(connection: &Connection, expected_spkis: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
     let certificate = connection
         .peer_certificates()
         .and_then(|chain| chain.first())
         .ok_or(Error::NoPeerCertificate)?;
     let spki = ParsedCertificate::try_from(certificate)?.subject_public_key_info();
-    if spki.as_ref() != expected_spki {
-        return Err(Error::PeerIdentity);
-    }
-    Ok(())
+    expected_spkis
+        .iter()
+        .find(|pin| pin.as_slice() == spki.as_ref())
+        .cloned()
+        .ok_or(Error::PeerIdentity)
 }
 
 fn finish<S: Read + Write>(
     mut connection: Connection,
     mut stream: S,
-    expected_spki: &[u8],
+    expected_spkis: &[Vec<u8>],
 ) -> Result<Channel<S>, Error> {
     while connection.is_handshaking() {
         connection.complete_io(&mut stream)?;
@@ -151,7 +176,7 @@ fn finish<S: Read + Write>(
     if connection.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
         return Err(Error::TlsVersion);
     }
-    verify_peer(&connection, expected_spki)?;
+    let peer_spki = verify_peer(&connection, expected_spkis)?;
 
     // Both endpoints must pass their local pin check before sending READY.
     // A rejected peer closes without READY, so neither side exposes a channel.
@@ -184,7 +209,7 @@ fn finish<S: Read + Write>(
         Connection::Client(connection) => Inner::Client(StreamOwned::new(connection, stream)),
         Connection::Server(connection) => Inner::Server(StreamOwned::new(connection, stream)),
     };
-    Ok(Channel { inner })
+    Ok(Channel { inner, peer_spki })
 }
 
 fn send_pending<S: Read + Write>(connection: &mut Connection, stream: &mut S) -> Result<(), Error> {
@@ -208,6 +233,7 @@ enum Inner<S: Read + Write> {
 /// deliberately not exposed.
 pub struct Channel<S: Read + Write> {
     inner: Inner<S>,
+    peer_spki: Vec<u8>,
 }
 
 impl<S: Read + Write> Read for Channel<S> {
@@ -236,6 +262,11 @@ impl<S: Read + Write> Write for Channel<S> {
 }
 
 impl<S: Read + Write> Channel<S> {
+    /// The exact DER SubjectPublicKeyInfo that matched the endpoint policy.
+    pub fn peer_spki(&self) -> &[u8] {
+        &self.peer_spki
+    }
+
     /// Send TLS close_notify and flush it before releasing the transport.
     pub fn close(mut self) -> Result<(), Error> {
         match &mut self.inner {

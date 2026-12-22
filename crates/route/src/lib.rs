@@ -31,6 +31,12 @@ pub enum Error {
     Limit,
     #[error("route state is unavailable")]
     State,
+    #[error("invalid or duplicate relay member")]
+    Member,
+    #[error("peer is not a registered relay member")]
+    NotMember,
+    #[error("relay member is not allowed to make this route request")]
+    Forbidden,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -162,6 +168,70 @@ impl Duplex for std::os::unix::net::UnixStream {
 impl WriteHalf for std::os::unix::net::UnixStream {
     fn shutdown_write(&mut self) -> io::Result<()> {
         self.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemberKind {
+    Bridge,
+    Device(DeviceId),
+}
+
+#[derive(Default)]
+pub struct Membership {
+    entries: Vec<(Vec<u8>, MemberKind)>,
+}
+
+impl Membership {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_bridge(&mut self, peer_spki: Vec<u8>) -> Result<(), Error> {
+        self.add(peer_spki, MemberKind::Bridge)
+    }
+
+    pub fn add_device(&mut self, peer_spki: Vec<u8>, device: DeviceId) -> Result<(), Error> {
+        if self
+            .entries
+            .iter()
+            .any(|(_, kind)| *kind == MemberKind::Device(device))
+        {
+            return Err(Error::Member);
+        }
+        self.add(peer_spki, MemberKind::Device(device))
+    }
+
+    fn add(&mut self, peer_spki: Vec<u8>, kind: MemberKind) -> Result<(), Error> {
+        if peer_spki.is_empty()
+            || self
+                .entries
+                .iter()
+                .any(|(pin, _)| pin.as_slice() == peer_spki.as_slice())
+        {
+            return Err(Error::Member);
+        }
+        self.entries.push((peer_spki, kind));
+        Ok(())
+    }
+
+    pub fn peer_spkis(&self) -> Vec<Vec<u8>> {
+        self.entries.iter().map(|(pin, _)| pin.clone()).collect()
+    }
+
+    /// Check a route request against the authenticated member identity. The
+    /// caller must pass only the pin returned by a verified transport handshake.
+    pub fn admit(&self, peer_spki: &[u8], request: RouteRequest) -> Result<(), Error> {
+        let (_, kind) = self
+            .entries
+            .iter()
+            .find(|(pin, _)| pin.as_slice() == peer_spki)
+            .ok_or(Error::NotMember)?;
+        match (*kind, request.kind) {
+            (MemberKind::Bridge, PeerKind::Bridge) => Ok(()),
+            (MemberKind::Device(device), PeerKind::Device) if device == request.device => Ok(()),
+            _ => Err(Error::Forbidden),
+        }
     }
 }
 

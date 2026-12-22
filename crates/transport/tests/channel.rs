@@ -79,7 +79,15 @@ impl Node {
     }
 
     fn endpoint(&self, roots: Vec<CertificateDer<'static>>, expected: &[u8]) -> Endpoint {
-        Endpoint::new(
+        self.endpoint_with_peers(roots, vec![expected.to_vec()])
+    }
+
+    fn endpoint_with_peers(
+        &self,
+        roots: Vec<CertificateDer<'static>>,
+        expected: Vec<Vec<u8>>,
+    ) -> Endpoint {
+        Endpoint::new_with_peers(
             self.role,
             &self.key_dir,
             vec![self.cert.clone()],
@@ -291,6 +299,63 @@ fn unrelated_authority_is_rejected_in_both_directions() {
     let (client_result, server_result) = pair(&client, &server);
     assert!(client_result.is_err());
     assert!(server_result.is_err());
+}
+
+#[test]
+fn server_accepts_multiple_pinned_peers_and_reports_identity() {
+    let ca = authority();
+    let relay = Node::new(&ca, Role::Server);
+    let bridge = Node::new(&ca, Role::Bridge);
+    let device = Node::new(&ca, Role::Bridge);
+    let server =
+        relay.endpoint_with_peers(vec![ca.der().clone()], vec![bridge.spki(), device.spki()]);
+    for peer in [&bridge, &device] {
+        let client = peer.endpoint(vec![ca.der().clone()], &relay.spki());
+        let (client_channel, server_channel) = pair(&client, &server);
+        let (mut client_channel, mut server_channel) =
+            (client_channel.unwrap(), server_channel.unwrap());
+        assert_eq!(client_channel.peer_spki(), relay.spki());
+        assert_eq!(server_channel.peer_spki(), peer.spki());
+        client_channel.write_all(b"ok").unwrap();
+        client_channel.flush().unwrap();
+        let mut bytes = [0u8; 2];
+        server_channel.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ok");
+        client_channel.close().unwrap();
+        let _ = server_channel.close();
+    }
+}
+
+#[test]
+fn server_rejects_peer_outside_allowlist() {
+    let ca = authority();
+    let relay = Node::new(&ca, Role::Server);
+    let bridge = Node::new(&ca, Role::Bridge);
+    let other = Node::new(&ca, Role::Bridge);
+    let server = relay.endpoint_with_peers(vec![ca.der().clone()], vec![other.spki()]);
+    let client = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let (client_result, server_result) = pair(&client, &server);
+    assert!(matches!(server_result, Err(Error::PeerIdentity)));
+    assert!(client_result.is_err());
+}
+
+#[test]
+fn client_requires_single_expected_server_pin() {
+    let ca = authority();
+    let relay = Node::new(&ca, Role::Server);
+    let bridge = Node::new(&ca, Role::Bridge);
+    let other = KeyPair::generate_for(&PKCS_ED25519)
+        .unwrap()
+        .subject_public_key_info();
+    let result = Endpoint::new_with_peers(
+        Role::Bridge,
+        &bridge.key_dir,
+        vec![bridge.cert.clone()],
+        vec![ca.der().clone()],
+        NAME,
+        vec![relay.spki(), other],
+    );
+    assert!(matches!(result, Err(Error::Configuration)));
 }
 
 #[test]

@@ -1,5 +1,7 @@
 use adbwire_identity::{self, Role};
-use adbwire_route::{DeviceId, Duplex, Error, RouteRequest, Router, StreamId, WriteHalf};
+use adbwire_route::{
+    DeviceId, Duplex, Error, Membership, RouteRequest, Router, StreamId, WriteHalf,
+};
 use adbwire_transport::Endpoint;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
@@ -74,7 +76,15 @@ impl Node {
     }
 
     fn endpoint(&self, roots: Vec<CertificateDer<'static>>, expected: &[u8]) -> Endpoint {
-        Endpoint::new(
+        self.endpoint_with_peers(roots, vec![expected.to_vec()])
+    }
+
+    fn endpoint_with_peers(
+        &self,
+        roots: Vec<CertificateDer<'static>>,
+        expected: Vec<Vec<u8>>,
+    ) -> Endpoint {
+        Endpoint::new_with_peers(
             self.role,
             &self.key_dir,
             vec![self.cert.clone()],
@@ -346,6 +356,100 @@ fn invalid_requests_are_rejected_and_peers_are_closed() {
 
     let other_stream = encode(RouteRequest::device(device, StreamId::new(2).unwrap()));
     assert!(matches!(rejected(&bridge, &other_stream), Error::Mismatch));
+}
+
+#[test]
+fn authenticated_members_admit_only_matching_route_requests() {
+    let ca = authority();
+    let relay = Node::new(&ca, Role::Server);
+    let bridge = Node::new(&ca, Role::Bridge);
+    let device_member = Node::new(&ca, Role::Bridge);
+    let device_id = DeviceId::from_bytes([6; 32]).unwrap();
+    let other_device = DeviceId::from_bytes([8; 32]).unwrap();
+    let stream = StreamId::new(44).unwrap();
+
+    let mut membership = Membership::new();
+    membership.add_bridge(bridge.spki()).unwrap();
+    membership
+        .add_device(device_member.spki(), device_id)
+        .unwrap();
+    let relay_endpoint = relay.endpoint_with_peers(vec![ca.der().clone()], membership.peer_spkis());
+    let bridge_endpoint = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let device_endpoint = device_member.endpoint(vec![ca.der().clone()], &relay.spki());
+    let bridge_pin = bridge.spki();
+    let device_pin = device_member.spki();
+
+    let (bridge_client, bridge_relay_stream) = pair();
+    let (device_client, device_relay_stream) = pair();
+    thread::scope(|scope| {
+        let relay_ref = &relay_endpoint;
+        let bridge_accept = scope.spawn(move || relay_ref.accept(bridge_relay_stream));
+        let device_accept = scope.spawn(move || relay_ref.accept(device_relay_stream));
+        let mut bridge_channel = bridge_endpoint.connect(bridge_client).unwrap();
+        let mut device_channel = device_endpoint.connect(device_client).unwrap();
+        let mut bridge_relay_channel = bridge_accept.join().unwrap().unwrap();
+        let mut device_relay_channel = device_accept.join().unwrap().unwrap();
+        assert_eq!(bridge_relay_channel.peer_spki(), bridge_pin.as_slice());
+        assert_eq!(device_relay_channel.peer_spki(), device_pin.as_slice());
+
+        RouteRequest::bridge(device_id, stream)
+            .write_to(&mut bridge_channel)
+            .unwrap();
+        RouteRequest::device(device_id, stream)
+            .write_to(&mut device_channel)
+            .unwrap();
+        bridge_channel.flush().unwrap();
+        device_channel.flush().unwrap();
+        let bridge_request = RouteRequest::read_from(&mut bridge_relay_channel).unwrap();
+        let device_request = RouteRequest::read_from(&mut device_relay_channel).unwrap();
+        membership
+            .admit(bridge_relay_channel.peer_spki(), bridge_request)
+            .unwrap();
+        membership
+            .admit(device_relay_channel.peer_spki(), device_request)
+            .unwrap();
+        assert!(matches!(
+            membership.admit(
+                bridge_relay_channel.peer_spki(),
+                RouteRequest::device(device_id, stream)
+            ),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            membership.admit(
+                device_relay_channel.peer_spki(),
+                RouteRequest::device(other_device, stream)
+            ),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            membership.admit(b"unknown-pin", bridge_request),
+            Err(Error::NotMember)
+        ));
+        let _ = bridge_channel.close();
+        let _ = device_channel.close();
+    });
+}
+
+#[test]
+fn membership_rejects_duplicate_or_empty_pins() {
+    let mut membership = Membership::new();
+    let pin = vec![1u8; 32];
+    let device = DeviceId::from_bytes([2; 32]).unwrap();
+    membership.add_bridge(pin.clone()).unwrap();
+    assert!(matches!(
+        membership.add_bridge(pin.clone()),
+        Err(Error::Member)
+    ));
+    assert!(matches!(
+        membership.add_bridge(Vec::new()),
+        Err(Error::Member)
+    ));
+    membership.add_device(vec![3u8; 32], device).unwrap();
+    assert!(matches!(
+        membership.add_device(vec![4u8; 32], device),
+        Err(Error::Member)
+    ));
 }
 
 #[test]

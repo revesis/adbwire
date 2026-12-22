@@ -17,6 +17,10 @@ Decoding rejects wrong versions, unknown peer kinds, zero device identifiers and
 
 The header is routing metadata, not authentication. **Relay membership authentication and encryption of the relay leg are not implemented.** A production ingress must authenticate and scope the relay membership connection before calling this router. The current tests intentionally model only a local host harness with Unix streams; they are not evidence that a deployed relay leg is protected.
 
+## Membership admission
+
+`Membership` binds verified TLS peer pins to either a bridge or a specific device identifier. It rejects empty or duplicate pins and duplicate device registrations. `Membership::admit` accepts a `RouteRequest` only from the matching authenticated member: a bridge may request bridge routes, while a device may request only routes carrying its registered device identifier. The peer pin must come from a completed transport handshake.
+
 ## Forwarding and lifecycle
 
 `Router::pair` splits both caller-supplied duplex streams, validates both headers, reserves the route key, and starts one copy task per direction. Bytes after the headers are never inspected or transformed. Closing one direction propagates a write shutdown to the opposite writer. Normal peer disconnect errors complete a route; an active key is always released when `pair` exits. Callers own I/O timeouts and transport connections.
@@ -29,5 +33,8 @@ Run `cargo test --locked -p adbwire-route`. Tests use paired local Unix streams 
 - Invalid versions, peer kinds and identifiers are rejected, and both peer streams close without forwarding.
 - Swapped roles and mismatched device or stream identifiers are rejected.
 - A duplicate active key and a request over the route limit are rejected while the existing route continues.
+- Two independently authenticated member channels are admitted with their matched peer pins; spoofed roles, device identifiers and unknown pins are rejected. This admission test reads route headers over authenticated TLS channels, while the separate forwarding test still uses local raw legs around the opaque route.
+
+Full-duplex forwarding over membership-authenticated relay legs, a listener, runtime integration and enrollment remain unimplemented.
 
 No listener, DNS lookup, external interface, stock ADB, Android device, enrollment or production certificate authority is involved.
