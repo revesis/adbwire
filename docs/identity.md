@@ -22,6 +22,8 @@ Both commands return the same public metadata. The digest is SHA-256 of the 32 r
 - Init syncs a private temporary file before publishing it without replacement. Concurrent attempts cannot overwrite a winner. A crash can leave a sensitive `.pending-*.key` file; show never selects these files. If storage reports an error, check with show before retrying: publication can precede a failed directory sync.
 - Show never writes or regenerates a key. Failure exits 1. With `--json`, inspect `error`: `identity_exists`, `identity_missing`, `identity_unsafe`, `identity_invalid`, `identity_generate` or `identity_storage`. Restore a trusted backup rather than silently substituting another identity.
 
+The in-process transport library loads validated PKCS#8 bytes through `adbwire-identity::load_pkcs8`; the CLI still exposes only public metadata. See [authenticated transport](transport.md) for the TLS 1.3 byte channel built on this storage boundary.
+
 ## Offline TLS interoperability tests
 
 Run `cargo test --locked -p adbwire-identity tls_tests`. The test harness loads newly provisioned keys through the same file checks as `identity show`. It uses rcgen to issue ephemeral test certificates and rustls to exchange real TLS records in memory. No listener, DNS query, system root store or persistent CA is involved.

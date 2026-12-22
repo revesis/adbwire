@@ -21,4 +21,4 @@ A transparent connection can grant full native ADB capabilities. It cannot enfor
 
 ## Current limits
 
-The [session gate](protocol.md) is a local decision model, not an enforcement point in the running app. Its caller is responsible for verified identity, trusted local events, accurate elapsed time, durable revocation and stream closure. The offline TLS lab uses a disposable test CA and is not a production trust store. Enrollment, live session controls and the remote data path remain unimplemented.
+The [session gate](protocol.md) is a local decision model, not an enforcement point in the running app. Its caller is responsible for verified identity, trusted local events, accurate elapsed time, durable revocation and stream closure. The [authenticated transport](transport.md) is a host-tested TLS 1.3 byte-stream primitive using test credentials. It is not a listener or enforcement service. The offline TLS labs use a disposable test CA and are not a production trust store. Enrollment, live session controls, relay/bridge networking and the remote data path remain unimplemented.

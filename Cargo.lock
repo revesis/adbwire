@@ -70,6 +70,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "adbwire-transport"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-identity",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

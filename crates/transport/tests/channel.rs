@@ -1,0 +1,312 @@
+use adbwire_identity::{self, Role};
+use adbwire_transport::{Channel, Endpoint, Error};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
+    IsCa, KeyPair, PKCS_ED25519, PublicKeyData,
+};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use std::{
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    thread,
+    time::Duration,
+};
+
+const NAME: &str = "relay.test";
+type Authority = CertifiedIssuer<'static, KeyPair>;
+
+fn authority() -> Authority {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Ephemeral test root");
+    CertifiedIssuer::self_signed(params, KeyPair::generate_for(&PKCS_ED25519).unwrap()).unwrap()
+}
+
+fn params(role: Role, serial: u64) -> CertificateParams {
+    let (name, usage) = match role {
+        Role::Server => (NAME, Usage::ServerAuth),
+        Role::Bridge => ("bridge.test", Usage::ClientAuth),
+    };
+    let mut params = CertificateParams::new(vec![name.into()]).unwrap();
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.extended_key_usages = vec![usage];
+    params.serial_number = Some((serial * 2 + u64::from(matches!(role, Role::Bridge))).into());
+    params
+}
+
+struct Node {
+    _dir: tempfile::TempDir,
+    key_dir: std::path::PathBuf,
+    role: Role,
+    key: KeyPair,
+    cert: CertificateDer<'static>,
+}
+
+impl Node {
+    fn new(ca: &Authority, role: Role) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key_dir = dir.path().join("keys");
+        adbwire_identity::init(&key_dir, role).unwrap();
+        let der = adbwire_identity::load_pkcs8(&key_dir, role).unwrap();
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(der.as_slice()),
+            &PKCS_ED25519,
+        )
+        .unwrap();
+        let cert = params(role, 1).signed_by(&key, ca).unwrap().der().clone();
+        Self {
+            _dir: dir,
+            key_dir,
+            role,
+            key,
+            cert,
+        }
+    }
+
+    fn renew(&mut self, ca: &Authority, serial: u64) {
+        self.cert = params(self.role, serial)
+            .signed_by(&self.key, ca)
+            .unwrap()
+            .der()
+            .clone();
+    }
+
+    fn spki(&self) -> Vec<u8> {
+        self.key.subject_public_key_info()
+    }
+
+    fn endpoint(&self, roots: Vec<CertificateDer<'static>>, expected: &[u8]) -> Endpoint {
+        Endpoint::new(
+            self.role,
+            &self.key_dir,
+            vec![self.cert.clone()],
+            roots,
+            NAME,
+            expected,
+        )
+        .unwrap()
+    }
+}
+
+fn timeout(stream: &UnixStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+}
+
+fn pair(
+    client: &Endpoint,
+    server: &Endpoint,
+) -> (
+    Result<Channel<UnixStream>, Error>,
+    Result<Channel<UnixStream>, Error>,
+) {
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    timeout(&client_stream);
+    timeout(&server_stream);
+    thread::scope(|scope| {
+        let server_task = scope.spawn(|| server.accept(server_stream));
+        let client_result = client.connect(client_stream);
+        let server_result = server_task.join().unwrap();
+        (client_result, server_result)
+    })
+}
+
+fn copy_capture(mut from: UnixStream, mut to: UnixStream) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                captured.extend_from_slice(&buffer[..n]);
+                if to.write_all(&buffer[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("relay copy failed: {error}"),
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+    captured
+}
+
+#[test]
+fn authenticated_channels_forward_binary_payload_through_opaque_proxy() {
+    let ca = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let relay = Node::new(&ca, Role::Server);
+    let client_endpoint = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let server_endpoint = relay.endpoint(vec![ca.der().clone()], &bridge.spki());
+
+    let (client_stream, relay_client_end) = UnixStream::pair().unwrap();
+    let (relay_server_end, server_stream) = UnixStream::pair().unwrap();
+    for stream in [
+        &client_stream,
+        &server_stream,
+        &relay_client_end,
+        &relay_server_end,
+    ] {
+        timeout(stream);
+    }
+    let relay_client_read = relay_client_end.try_clone().unwrap();
+    let relay_server_read = relay_server_end.try_clone().unwrap();
+    let client_to_server = thread::spawn(move || copy_capture(relay_client_end, relay_server_end));
+    let server_to_client =
+        thread::spawn(move || copy_capture(relay_server_read, relay_client_read));
+
+    let (client_channel, server_channel) = thread::scope(|scope| {
+        let server_task = scope.spawn(|| server_endpoint.accept(server_stream));
+        let client_channel = client_endpoint.connect(client_stream).unwrap();
+        let server_channel = server_task.join().unwrap().unwrap();
+        (client_channel, server_channel)
+    });
+
+    let marker = b"adbwire-opaque-marker";
+    let mut payload = vec![0u8; 48_000];
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte = ((index * 37 + 11) % 251) as u8;
+    }
+    payload[100..100 + marker.len()].copy_from_slice(marker);
+    let mut reply = vec![0u8; 32_000];
+    for (index, byte) in reply.iter_mut().enumerate() {
+        *byte = ((index * 19 + 7) % 253) as u8;
+    }
+    reply[200..200 + marker.len()].copy_from_slice(marker);
+
+    thread::scope(|scope| {
+        let client_task = scope.spawn(|| {
+            let mut channel = client_channel;
+            channel.write_all(&payload).unwrap();
+            channel.flush().unwrap();
+            let mut received = vec![0u8; reply.len()];
+            channel.read_exact(&mut received).unwrap();
+            assert_eq!(received, reply);
+            channel.close().unwrap();
+        });
+        let server_task = scope.spawn(|| {
+            let mut channel = server_channel;
+            let mut received = vec![0u8; payload.len()];
+            channel.read_exact(&mut received).unwrap();
+            assert_eq!(received, payload);
+            channel.write_all(&reply).unwrap();
+            channel.flush().unwrap();
+            channel.close().unwrap();
+        });
+        client_task.join().unwrap();
+        server_task.join().unwrap();
+    });
+
+    let captured_client_to_server = client_to_server.join().unwrap();
+    let captured_server_to_client = server_to_client.join().unwrap();
+    for captured in [&captured_client_to_server, &captured_server_to_client] {
+        assert!(!captured.is_empty());
+        assert!(
+            captured
+                .windows(marker.len())
+                .all(|window| window != marker)
+        );
+        assert!(
+            captured
+                .windows(b"adbwire-ready/1\n".len())
+                .all(|window| window != b"adbwire-ready/1\n")
+        );
+    }
+    assert!(captured_client_to_server.len() >= payload.len());
+    assert!(captured_server_to_client.len() >= reply.len());
+}
+
+#[test]
+fn renewed_certificate_keeps_the_authenticated_peer() {
+    let ca = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let mut relay = Node::new(&ca, Role::Server);
+    for serial in [1, 2] {
+        if serial == 2 {
+            relay.renew(&ca, serial);
+        }
+        let client_endpoint = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+        let server_endpoint = relay.endpoint(vec![ca.der().clone()], &bridge.spki());
+        let (client, server) = pair(&client_endpoint, &server_endpoint);
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
+        client.write_all(b"ping").unwrap();
+        client.flush().unwrap();
+        let mut ping = [0u8; 4];
+        server.read_exact(&mut ping).unwrap();
+        assert_eq!(&ping, b"ping");
+        server.write_all(b"pong").unwrap();
+        server.flush().unwrap();
+        let mut pong = [0u8; 4];
+        client.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+        client.close().unwrap();
+        let _ = server.close();
+    }
+}
+
+#[test]
+fn wrong_peer_pin_closes_without_exposing_a_channel() {
+    let ca = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let relay = Node::new(&ca, Role::Server);
+    let wrong = KeyPair::generate_for(&PKCS_ED25519)
+        .unwrap()
+        .subject_public_key_info();
+
+    let client = bridge.endpoint(vec![ca.der().clone()], &wrong);
+    let server = relay.endpoint(vec![ca.der().clone()], &bridge.spki());
+    let (client_result, server_result) = pair(&client, &server);
+    assert!(matches!(client_result, Err(Error::PeerIdentity)));
+    assert!(server_result.is_err());
+
+    let client = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let server = relay.endpoint(vec![ca.der().clone()], &wrong);
+    let (client_result, server_result) = pair(&client, &server);
+    assert!(matches!(server_result, Err(Error::PeerIdentity)));
+    assert!(client_result.is_err());
+}
+
+#[test]
+fn unrelated_authority_is_rejected_in_both_directions() {
+    let ca = authority();
+    let foreign = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let relay = Node::new(&ca, Role::Server);
+
+    let client = bridge.endpoint(vec![foreign.der().clone()], &relay.spki());
+    let server = relay.endpoint(vec![ca.der().clone()], &bridge.spki());
+    let (client_result, server_result) = pair(&client, &server);
+    assert!(client_result.is_err());
+    assert!(server_result.is_err());
+
+    let client = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let server = relay.endpoint(vec![foreign.der().clone()], &bridge.spki());
+    let (client_result, server_result) = pair(&client, &server);
+    assert!(client_result.is_err());
+    assert!(server_result.is_err());
+}
+
+#[test]
+fn role_methods_cannot_be_swapped() {
+    let ca = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let relay = Node::new(&ca, Role::Server);
+    let client_endpoint = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let server_endpoint = relay.endpoint(vec![ca.der().clone()], &bridge.spki());
+    let (a, b) = UnixStream::pair().unwrap();
+    assert!(matches!(
+        client_endpoint.accept(a),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        server_endpoint.connect(b),
+        Err(Error::Configuration)
+    ));
+}

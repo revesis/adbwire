@@ -145,6 +145,12 @@ fn check_owner(file: &File, mode: u32) -> Result<(), Error> {
     Ok(())
 }
 
+/// Load a validated PKCS#8 key for in-process TLS use.
+/// Never log, serialize or expose this value through a CLI command.
+pub fn load_pkcs8(path: &Path, role: Role) -> Result<Zeroizing<Vec<u8>>, Error> {
+    read_key(path, role)
+}
+
 pub fn show(path: &Path, role: Role) -> Result<PublicIdentity, Error> {
     describe(&read_key(path, role)?)
 }
