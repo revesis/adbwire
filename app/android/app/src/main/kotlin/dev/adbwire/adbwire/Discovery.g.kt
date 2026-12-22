@@ -641,6 +641,7 @@ interface DiscoveryApi {
   fun startTimer()
   fun stopTimer()
   fun timerSnapshot(): TimerSnapshot
+  suspend fun enrollDevice(): Boolean
   fun startDeviceAgent(): Boolean
   fun stopDeviceAgent()
   fun deviceAgentRunning(): Boolean
@@ -754,6 +755,23 @@ interface DiscoveryApi {
               DiscoveryPigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.enrollDevice$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.enrollDevice())
+              } catch (exception: Throwable) {
+                DiscoveryPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
           }
         } else {
           channel.setMessageHandler(null)

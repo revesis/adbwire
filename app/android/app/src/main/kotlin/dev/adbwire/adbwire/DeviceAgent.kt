@@ -3,6 +3,9 @@ package dev.adbwire.adbwire
 import java.io.File
 
 internal object DeviceAgent {
+    fun enroll(bootstrapFile: File): Boolean =
+        NativeCore.enrollDevice(bootstrapFile.absolutePath)
+
     fun start(configFile: File, connector: LocalAdbConnector): Boolean =
         NativeCore.startDeviceAgent(configFile.absolutePath, connector)
 

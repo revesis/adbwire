@@ -2,7 +2,9 @@
 //! are not implemented; config and certificates are explicit local development
 //! inputs. The Kotlin connector owns fresh local endpoint validation per stream.
 use adbwire_device::{DeviceRuntime, Error as DeviceError, LocalProvider};
+use adbwire_enroll::{EnrollPayload, enroll};
 use adbwire_identity::Role;
+use adbwire_pki::{UsageKind, make_request};
 use adbwire_route::DeviceId;
 use adbwire_transport::Endpoint;
 use jni::{
@@ -17,6 +19,7 @@ use std::{
     io::Read,
     net::ToSocketAddrs,
     os::fd::FromRawFd,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
@@ -100,6 +103,159 @@ fn parse_config(text: &str) -> Result<Config, &'static str> {
         return Err("config_name");
     }
     Ok(config)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bootstrap {
+    enroll: String,
+    relay: String,
+    relay_server_name: String,
+    relay_pin: String,
+    device_id: String,
+    device_name: String,
+    bridge_pin: String,
+    token: String,
+    ca_certificate: String,
+}
+
+fn set_last_error(code: &'static str) {
+    if let Ok(mut error) = LAST_ERROR.lock() {
+        *error = code;
+    }
+}
+
+fn enroll_device(bootstrap_path: &str) -> Result<(), &'static str> {
+    set_last_error("");
+    let result = enroll_device_inner(bootstrap_path);
+    if let Err(code) = result {
+        set_last_error(code);
+    }
+    result
+}
+
+fn enroll_device_inner(bootstrap_path: &str) -> Result<(), &'static str> {
+    let bootstrap_file = Path::new(bootstrap_path);
+    let bytes = read_bounded(bootstrap_file, MAX_CONFIG_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "config_encoding")?;
+    let bootstrap: Bootstrap = serde_json::from_str(text).map_err(|_| "config_schema")?;
+    let token = decode_hex(&bootstrap.token, 32)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or("config_token")?;
+    let token: [u8; 32] = token.try_into().map_err(|_| "config_token")?;
+    let device_bytes = decode_hex(&bootstrap.device_id, 32)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or("config_device")?;
+    let device_bytes: [u8; 32] = device_bytes.try_into().map_err(|_| "config_device")?;
+    let _device_id = DeviceId::from_bytes(device_bytes).map_err(|_| "config_device")?;
+    let relay_pin = decode_hex(&bootstrap.relay_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
+    let _bridge_pin = decode_hex(&bootstrap.bridge_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
+    let ca_certificate =
+        decode_hex(&bootstrap.ca_certificate, MAX_DER_BYTES as usize).ok_or("config_ca")?;
+    if bootstrap.relay_server_name.is_empty()
+        || bootstrap.device_name.is_empty()
+        || bootstrap.relay_server_name.len() > 253
+        || bootstrap.device_name.len() > 253
+    {
+        return Err("config_name");
+    }
+    let Some((host, port)) = bootstrap.relay.rsplit_once(':') else {
+        return Err("config_relay");
+    };
+    if host.is_empty()
+        || port.parse::<std::num::NonZeroU16>().is_err()
+        || bootstrap.relay.contains(char::is_whitespace)
+    {
+        return Err("config_relay");
+    }
+    let enroll_address = bootstrap
+        .enroll
+        .to_socket_addrs()
+        .map_err(|_| "config_enroll")?
+        .next()
+        .ok_or("config_enroll")?;
+    let base = bootstrap_file.parent().ok_or("config_output")?;
+    let agent_dir = base.join("agent");
+    if agent_dir.exists() {
+        return Err("config_exists");
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&agent_dir)
+        .map_err(|_| "config_output")?;
+    let membership_dir = agent_dir.join("membership");
+    let inner_dir = agent_dir.join("inner");
+    adbwire_identity::init(&membership_dir, Role::Bridge).map_err(|_| "config_identity")?;
+    adbwire_identity::init(&inner_dir, Role::Server).map_err(|_| "config_identity")?;
+    let membership_csr = make_request(
+        &membership_dir,
+        Role::Bridge,
+        &bootstrap.device_name,
+        UsageKind::Client,
+    )
+    .map_err(|_| "config_csr")?;
+    let inner_csr = make_request(
+        &inner_dir,
+        Role::Server,
+        &bootstrap.device_name,
+        UsageKind::Server,
+    )
+    .map_err(|_| "config_csr")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "config_runtime")?;
+    let bundle = runtime
+        .block_on(enroll(
+            enroll_address,
+            vec![CertificateDer::from(ca_certificate)],
+            &bootstrap.relay_server_name,
+            &relay_pin,
+            &EnrollPayload {
+                token: token.to_vec(),
+                device_id: device_bytes,
+                device_name: bootstrap.device_name.clone(),
+                membership_csr,
+                inner_csr,
+            },
+        ))
+        .map_err(|error| match error {
+            adbwire_enroll::Error::Rejected { .. } => "enroll_rejected",
+            adbwire_enroll::Error::Timeout => "enroll_timeout",
+            adbwire_enroll::Error::Transport(_) => "enroll_transport",
+            _ => "enroll_failed",
+        })?;
+    let write_file = |name: &str, contents: &[u8]| -> Result<(), &'static str> {
+        let path = agent_dir.join(name);
+        std::fs::write(&path, contents).map_err(|_| "config_output")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "config_output")
+    };
+    write_file("membership.der", &bundle.membership_certificate)?;
+    write_file("inner.der", &bundle.inner_certificate)?;
+    write_file("ca.der", &bundle.ca_certificate)?;
+    let base_text = base.to_string_lossy();
+    let document = serde_json::json!({
+        "relay": bootstrap.relay,
+        "device_id": bootstrap.device_id,
+        "membership_identity_dir": format!("{base_text}/agent/membership"),
+        "inner_identity_dir": format!("{base_text}/agent/inner"),
+        "membership_certificate": format!("{base_text}/agent/membership.der"),
+        "inner_certificate": format!("{base_text}/agent/inner.der"),
+        "root": format!("{base_text}/agent/ca.der"),
+        "relay_server_name": bootstrap.relay_server_name,
+        "relay_pin": bootstrap.relay_pin,
+        "bridge_server_name": bootstrap.device_name,
+        "bridge_pin": bootstrap.bridge_pin
+    });
+    let mut config = serde_json::to_vec_pretty(&document).map_err(|_| "config_output")?;
+    config.push(b'\n');
+    let config_path = base.join("device-agent.json");
+    std::fs::write(&config_path, config).map_err(|_| "config_output")?;
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| "config_output")?;
+    let _ = std::fs::remove_file(bootstrap_file);
+    Ok(())
 }
 
 fn jni_provider(connector: GlobalRef, vm: JavaVM) -> Arc<LocalProvider> {
@@ -233,6 +389,19 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_startDeviceAgent(
         return 0;
     };
     start_agent(&path, connector, vm).is_ok().into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_enrollDevice(
+    mut env: JNIEnv,
+    _: JObject,
+    bootstrap_path: JString,
+) -> jboolean {
+    let Ok(path) = env.get_string(&bootstrap_path) else {
+        return 0;
+    };
+    let path: String = path.into();
+    enroll_device(&path).is_ok().into()
 }
 
 #[unsafe(no_mangle)]

@@ -12,7 +12,9 @@ crate-type = ["cdylib"]
 [dependencies]
 adbwire-core = { path = "../core" }
 adbwire-device = { path = "../device" }
+adbwire-enroll = { path = "../enroll" }
 adbwire-identity = { path = "../identity" }
+adbwire-pki = { path = "../pki" }
 adbwire-protocol = { path = "../protocol" }
 adbwire-route = { path = "../route" }
 adbwire-transport = { path = "../transport" }

@@ -8,6 +8,7 @@ version = "0.0.1-dev"
 dependencies = [
  "adbwire-bridge",
  "adbwire-config",
+ "adbwire-enroll",
  "adbwire-identity",
  "adbwire-pki",
  "adbwire-registry",
@@ -27,7 +28,9 @@ version = "0.0.1-dev"
 dependencies = [
  "adbwire-core",
  "adbwire-device",
+ "adbwire-enroll",
  "adbwire-identity",
+ "adbwire-pki",
  "adbwire-protocol",
  "adbwire-route",
  "adbwire-transport",
@@ -82,6 +85,17 @@ dependencies = [
  "rcgen",
  "rustls-pki-types",
  "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "adbwire-enroll"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-transport",
+ "rustls-pki-types",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]

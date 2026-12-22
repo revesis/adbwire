@@ -7,6 +7,7 @@ internal object NativeCore {
 
     external fun version(): String
     external fun demo(action: Int, revision: Long, elapsedMs: Long): LongArray?
+    external fun enrollDevice(bootstrapPath: String): Boolean
     external fun startDeviceAgent(configPath: String, connector: LocalAdbConnector): Boolean
     external fun stopDeviceAgent(): Boolean
     external fun deviceAgentRunning(): Boolean

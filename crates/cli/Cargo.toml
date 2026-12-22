@@ -19,6 +19,7 @@ rustls-pki-types = "1"
 tokio = { version = "1", features = ["net", "rt", "time"] }
 
 [dev-dependencies]
+adbwire-enroll = { path = "../enroll" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
 rustls-pki-types = "1"
 tempfile = "3"

@@ -71,6 +71,9 @@ enum Command {
         /// Existing development PKI directory for admin enrollment.
         #[arg(long)]
         pki_dir: Option<PathBuf>,
+        /// Optional enrollment TLS listener (requires relay certificate options).
+        #[arg(long)]
+        enroll_bind: Option<SocketAddr>,
     },
     /// Query a local management service.
     #[command(subcommand)]
@@ -81,6 +84,33 @@ enum Command {
     /// Create a local development CA and issue member certificates.
     #[command(subcommand)]
     Pki(PkiCommand),
+    /// Create a device bootstrap file for Android network enrollment.
+    DeviceBootstrap {
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        enroll: String,
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        relay_server_name: String,
+        #[arg(long)]
+        relay_pin: String,
+        #[arg(long)]
+        device_server_name: String,
+        #[arg(long)]
+        bridge_pin: String,
+        #[arg(long)]
+        ca_file: PathBuf,
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Create device keys, redeem an admin invitation and write Android files.
     DeviceEnroll {
         #[arg(long)]
@@ -676,6 +706,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             relay_server_name,
             relay_allow_public,
             pki_dir,
+            enroll_bind,
         } => {
             let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
             let cfg = validate(file, Some(Role::Server))?;
@@ -688,14 +719,16 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 relay_cert,
                 relay_ca,
                 relay_server_name,
+                enroll_bind,
             ) {
-                (None, None, None, None, None) if !relay_allow_public => None,
+                (None, None, None, None, None, None) if !relay_allow_public => None,
                 (
                     Some(bind),
                     Some(identity_dir),
                     Some(certificate),
                     Some(root),
                     Some(server_name),
+                    enroll_bind,
                 ) => Some(adbwire_server::RelayOptions {
                     bind,
                     identity_dir,
@@ -703,6 +736,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
                     root,
                     server_name,
                     allow_public: relay_allow_public,
+                    enroll_bind,
                 }),
                 _ => {
                     return Err(Failure(
@@ -834,6 +868,97 @@ fn run(cmd: Command) -> Result<(), Failure> {
         },
         Command::Registry(command) => run_registry(command),
         Command::Pki(command) => run_pki(command),
+        Command::DeviceBootstrap {
+            runtime_dir,
+            output,
+            enroll,
+            relay,
+            device_id,
+            relay_server_name,
+            relay_pin,
+            device_server_name,
+            bridge_pin,
+            ca_file,
+            ttl,
+            json: json_output,
+        } => {
+            let device_bytes = decode_hex(&device_id, 32)
+                .filter(|bytes| bytes.len() == 32)
+                .ok_or_else(|| {
+                    Failure(
+                        "device_bootstrap",
+                        "device id must be 64 hexadecimal characters".into(),
+                    )
+                })?;
+            let device_bytes: [u8; 32] = device_bytes.try_into().unwrap();
+            adbwire_registry::DeviceId::from_bytes(device_bytes).map_err(|_| {
+                Failure("device_bootstrap", "device id must not be all zero".into())
+            })?;
+            validate_pin(&relay_pin, "relay pin")?;
+            validate_pin(&bridge_pin, "bridge pin")?;
+            if relay_server_name.is_empty()
+                || device_server_name.is_empty()
+                || relay_server_name.len() > 253
+                || device_server_name.len() > 253
+            {
+                return Err(Failure("device_bootstrap", "invalid server names".into()));
+            }
+            for (label, value) in [("enroll", &enroll), ("relay", &relay)] {
+                let Some((host, port)) = value.rsplit_once(':') else {
+                    return Err(Failure(
+                        "device_bootstrap",
+                        format!("{label} must be host:port"),
+                    ));
+                };
+                if host.is_empty()
+                    || port.parse::<std::num::NonZeroU16>().is_err()
+                    || value.contains(char::is_whitespace)
+                {
+                    return Err(Failure(
+                        "device_bootstrap",
+                        format!("{label} must be host:port"),
+                    ));
+                }
+            }
+            let ca = std::fs::read(&ca_file).map_err(|error| Failure("io", error.to_string()))?;
+            if ca.is_empty() || ca.len() > 64 * 1024 {
+                return Err(Failure(
+                    "device_bootstrap",
+                    "invalid CA certificate file".into(),
+                ));
+            }
+            let invite = admin_call(
+                runtime_dir,
+                json!({"op":"registry_invite","role":"device","device_id":device_id,"ttl":ttl}),
+            )?;
+            let token = invite["token"].as_str().unwrap_or_default();
+            let document = json!({
+                "enroll": enroll,
+                "relay": relay,
+                "relay_server_name": relay_server_name,
+                "relay_pin": relay_pin,
+                "device_id": device_id,
+                "device_name": device_server_name,
+                "bridge_pin": bridge_pin,
+                "token": token,
+                "ca_certificate": encode_hex(&ca)
+            });
+            let mut bytes = serde_json::to_vec_pretty(&document)
+                .map_err(|error| Failure("device_bootstrap", error.to_string()))?;
+            bytes.push(b'\n');
+            std::fs::write(&output, bytes).map_err(|error| Failure("io", error.to_string()))?;
+            std::fs::set_permissions(&output, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .map_err(|error| Failure("io", error.to_string()))?;
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"output":output.to_string_lossy(),"device_id":device_id})
+                );
+            } else {
+                println!("Device bootstrap written: {}", output.display());
+            }
+            Ok(())
+        }
         Command::DeviceEnroll {
             runtime_dir,
             output,
@@ -1186,6 +1311,7 @@ fn main() -> ExitCode {
             | Command::Pki(PkiCommand::Init { json: true, .. })
             | Command::Pki(PkiCommand::Issue { json: true, .. })
             | Command::DeviceEnroll { json: true, .. }
+            | Command::DeviceBootstrap { json: true, .. }
     );
     let server = matches!(cmd, Command::Server { .. });
     match run(cmd) {

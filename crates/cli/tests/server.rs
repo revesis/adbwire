@@ -1,6 +1,6 @@
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
-    IsCa, KeyPair, PKCS_ED25519,
+    IsCa, KeyPair, PKCS_ED25519, PublicKeyData,
 };
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use std::path::PathBuf;
@@ -173,7 +173,7 @@ fn admin_socket_manages_registry_invitations_and_revocation() {
     drop(server);
 }
 
-fn relay_material(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn relay_material(root: &Path) -> (PathBuf, PathBuf, PathBuf, Vec<u8>) {
     let key_dir = root.join("identity");
     adbwire_identity::init(&key_dir, adbwire_identity::Role::Server).unwrap();
     let der = adbwire_identity::load_pkcs8(&key_dir, adbwire_identity::Role::Server).unwrap();
@@ -197,16 +197,17 @@ fn relay_material(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let cert = params.signed_by(&key, &ca).unwrap().der().clone();
     let cert_path = root.join("relay.der");
     let ca_path = root.join("ca.der");
+    let pin = key.subject_public_key_info();
     fs::write(&cert_path, cert.as_ref()).unwrap();
     fs::write(&ca_path, ca.der().as_ref()).unwrap();
-    (key_dir, cert_path, ca_path)
+    (key_dir, cert_path, ca_path, pin)
 }
 
 #[test]
 fn server_starts_loopback_relay_and_reports_address() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let (identity_dir, certificate, root_ca) = relay_material(root);
+    let (identity_dir, certificate, root_ca, _) = relay_material(root);
     let mut child = Server(
         command(root, SERVER)
             .args(["--relay-bind", "127.0.0.1:0", "--identity-dir"])
@@ -322,10 +323,109 @@ fn admin_enrollment_issues_device_bundle_from_one_command() {
 }
 
 #[test]
+fn network_enrollment_issues_certificates_over_server_authenticated_tls() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let (identity_dir, certificate, root_ca, server_pin) = relay_material(root);
+    let pki_dir = root.join("pki");
+    adbwire_pki::Pki::init(&pki_dir).unwrap();
+    let enroll_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut command = command(root, SERVER);
+    command
+        .args(["--relay-bind", "127.0.0.1:0", "--identity-dir"])
+        .arg(&identity_dir)
+        .arg("--relay-cert")
+        .arg(&certificate)
+        .arg("--relay-ca")
+        .arg(&root_ca)
+        .args(["--relay-server-name", "relay.test", "--pki-dir"])
+        .arg(&pki_dir)
+        .arg("--enroll-bind")
+        .arg(format!("127.0.0.1:{enroll_port}"))
+        .stderr(Stdio::null());
+    let mut child = Server(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(child.0.try_wait().unwrap().is_none(), "early server exit");
+        if root.join("run/admin.sock").exists() && status(root)["status"]["pid"] == child.0.id() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "startup timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let device_id = "22".repeat(32);
+    let (_, invite) = admin_json(
+        root,
+        &[
+            "invite",
+            "--role",
+            "device",
+            "--device-id",
+            &device_id,
+            "--ttl",
+            "120",
+        ],
+    );
+    let token = decode_hex(invite["token"].as_str().unwrap());
+    let membership_dir = root.join("device-membership");
+    let inner_dir = root.join("device-inner");
+    adbwire_identity::init(&membership_dir, adbwire_identity::Role::Bridge).unwrap();
+    adbwire_identity::init(&inner_dir, adbwire_identity::Role::Server).unwrap();
+    let membership_csr = adbwire_pki::make_request(
+        &membership_dir,
+        adbwire_identity::Role::Bridge,
+        "device.test",
+        adbwire_pki::UsageKind::Client,
+    )
+    .unwrap();
+    let inner_csr = adbwire_pki::make_request(
+        &inner_dir,
+        adbwire_identity::Role::Server,
+        "device.test",
+        adbwire_pki::UsageKind::Server,
+    )
+    .unwrap();
+    let ca_der = rustls_pki_types::CertificateDer::from(fs::read(&root_ca).unwrap());
+    let bundle = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(adbwire_enroll::enroll(
+            format!("127.0.0.1:{enroll_port}").parse().unwrap(),
+            vec![ca_der],
+            "relay.test",
+            &server_pin,
+            &adbwire_enroll::EnrollPayload {
+                token,
+                device_id: [0x22; 32],
+                device_name: "device.test".into(),
+                membership_csr,
+                inner_csr,
+            },
+        ))
+        .unwrap();
+    assert!(!bundle.membership_certificate.is_empty());
+    assert!(!bundle.inner_certificate.is_empty());
+    assert!(!bundle.ca_certificate.is_empty());
+    let (ok, list) = admin_json(root, &["list"]);
+    assert!(ok);
+    assert_eq!(list["members"][0]["role"], "device");
+    assert_eq!(
+        list["members"][0]["peer_spki"],
+        encode_hex(&bundle.membership_spki)
+    );
+    drop(child);
+}
+
+#[test]
 fn server_rejects_non_loopback_relay_bind() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let (identity_dir, certificate, root_ca) = relay_material(root);
+    let (identity_dir, certificate, root_ca, _) = relay_material(root);
     let output = command(root, SERVER)
         .args(["--relay-bind", "0.0.0.0:0", "--identity-dir"])
         .arg(&identity_dir)

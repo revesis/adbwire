@@ -202,6 +202,89 @@ impl Endpoint {
     }
 }
 
+/// Server-authenticated TLS 1.3 endpoint for bootstrap enrollment. Clients do
+/// not present a certificate here; enrollment credentials authenticate the
+/// request before certificates are issued.
+pub struct EnrollmentServerEndpoint {
+    config: Arc<ServerConfig>,
+}
+
+impl EnrollmentServerEndpoint {
+    pub fn new(
+        role: Role,
+        key_dir: &Path,
+        certificate_chain: Vec<CertificateDer<'static>>,
+    ) -> Result<Self, Error> {
+        if !matches!(role, Role::Server) || certificate_chain.is_empty() {
+            return Err(Error::Configuration);
+        }
+        let key_der = adbwire_identity::load_pkcs8(key_dir, role)?;
+        let key: PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(key_der.to_vec()).into();
+        let config = ServerConfig::builder_with_protocol_versions(&[&TLS13])
+            .with_no_client_auth()
+            .with_single_cert(certificate_chain, key)?;
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+
+    pub async fn accept_async<T>(&self, stream: T) -> Result<AsyncChannel<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let connection = ServerConnection::new(self.config.clone())?.into();
+        finish_async_inner(connection, stream, None).await
+    }
+}
+
+/// Client endpoint for bootstrap enrollment. It verifies the relay certificate
+/// chain, server name and pinned server public key but presents no client cert.
+pub struct EnrollmentClientEndpoint {
+    config: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    expected_server_pin: Vec<u8>,
+}
+
+impl EnrollmentClientEndpoint {
+    pub fn new(
+        roots: Vec<CertificateDer<'static>>,
+        server_name: &str,
+        expected_server_pin: &[u8],
+    ) -> Result<Self, Error> {
+        if roots.is_empty() || expected_server_pin.is_empty() {
+            return Err(Error::Configuration);
+        }
+        let mut store = RootCertStore::empty();
+        for root in roots {
+            store.add(root).map_err(|_| Error::Configuration)?;
+        }
+        let server_name =
+            ServerName::try_from(server_name.to_owned()).map_err(|_| Error::Configuration)?;
+        let config = ClientConfig::builder_with_protocol_versions(&[&TLS13])
+            .with_root_certificates(store)
+            .with_no_client_auth();
+        Ok(Self {
+            config: Arc::new(config),
+            server_name,
+            expected_server_pin: expected_server_pin.to_vec(),
+        })
+    }
+
+    pub async fn connect_async<T>(&self, stream: T) -> Result<AsyncChannel<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let connection =
+            ClientConnection::new(self.config.clone(), self.server_name.clone())?.into();
+        finish_async(
+            connection,
+            stream,
+            std::slice::from_ref(&self.expected_server_pin),
+        )
+        .await
+    }
+}
+
 fn verify_peer(connection: &Connection, expected_spkis: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
     let certificate = connection
         .peer_certificates()
@@ -371,9 +454,20 @@ async fn read_tls_async<T: AsyncRead + Unpin>(
 }
 
 async fn finish_async<T>(
+    connection: Connection,
+    stream: T,
+    expected_spkis: &[Vec<u8>],
+) -> Result<AsyncChannel<T>, Error>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    finish_async_inner(connection, stream, Some(expected_spkis)).await
+}
+
+async fn finish_async_inner<T>(
     mut connection: Connection,
     mut stream: T,
-    expected_spkis: &[Vec<u8>],
+    expected_spkis: Option<&[Vec<u8>]>,
 ) -> Result<AsyncChannel<T>, Error>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -387,7 +481,10 @@ where
     if connection.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
         return Err(Error::TlsVersion);
     }
-    let peer_spki = verify_peer(&connection, expected_spkis)?;
+    let peer_spki = match expected_spkis {
+        Some(expected) => verify_peer(&connection, expected)?,
+        None => Vec::new(),
+    };
     connection.writer().write_all(READY)?;
     flush_tls_async(&mut connection, &mut stream).await?;
     let mut ready = [0u8; READY.len()];

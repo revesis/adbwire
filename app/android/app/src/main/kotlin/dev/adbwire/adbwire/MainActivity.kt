@@ -124,6 +124,10 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override fun timerSnapshot(): TimerSnapshot = TimerService.snapshot()
 
+    override suspend fun enrollDevice(): Boolean = withContext(Dispatchers.IO) {
+        DeviceAgent.enroll(java.io.File(filesDir, "device-enroll.json"))
+    }
+
     override fun startDeviceAgent(): Boolean = DeviceAgentService.requestStart(this)
 
     override fun stopDeviceAgent() {

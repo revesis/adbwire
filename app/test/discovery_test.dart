@@ -67,6 +67,8 @@ class FakeDiscovery extends DiscoveryApi {
 
   bool agentRunning = false;
   @override
+  Future<bool> enrollDevice() async => false;
+  @override
   Future<bool> startDeviceAgent() async => agentRunning = true;
   @override
   Future<void> stopDeviceAgent() async => agentRunning = false;

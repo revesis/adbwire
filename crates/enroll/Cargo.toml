@@ -1,0 +1,13 @@
+[package]
+name = "adbwire-enroll"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+adbwire-transport = { path = "../transport" }
+rustls-pki-types = "1"
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "time"] }

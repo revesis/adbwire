@@ -117,6 +117,8 @@ abstract class DiscoveryApi {
   void startTimer();
   void stopTimer();
   TimerSnapshot timerSnapshot();
+  @async
+  bool enrollDevice();
   bool startDeviceAgent();
   void stopDeviceAgent();
   bool deviceAgentRunning();

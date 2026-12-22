@@ -4,7 +4,7 @@ use adbwire_identity::Role;
 use adbwire_pki::{Pki, UsageKind};
 use adbwire_registry::{DeviceId, Enrollment, EnrollmentToken, MemberKind, Registry};
 use adbwire_relay::Relay;
-use adbwire_transport::Endpoint;
+use adbwire_transport::{Endpoint, EnrollmentServerEndpoint};
 use rusqlite::{Connection, OpenFlags};
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    net::{TcpListener, UnixListener, UnixStream},
     runtime::Builder,
     signal::unix::{SignalKind, signal},
     time::timeout,
@@ -411,6 +411,57 @@ pub struct RelayOptions {
     pub root: PathBuf,
     pub server_name: String,
     pub allow_public: bool,
+    pub enroll_bind: Option<SocketAddr>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkEnroll {
+    token: String,
+    device_id: String,
+    device_name: String,
+    membership_csr: String,
+    inner_csr: String,
+}
+
+async fn handle_enrollment_connection(
+    stream: tokio::net::TcpStream,
+    endpoint: Arc<EnrollmentServerEndpoint>,
+    registry: Arc<StdMutex<Registry>>,
+    pki: Option<Arc<StdMutex<Pki>>>,
+) -> io::Result<()> {
+    let mut channel = endpoint
+        .accept_async(stream)
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while request.len() < MAX_REQUEST && !request.contains(&b'\n') {
+        let read = channel.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        request.extend_from_slice(&chunk[..read]);
+    }
+    if request.len() > MAX_REQUEST || !request.ends_with(b"\n") {
+        return Ok(());
+    }
+    let enroll: NetworkEnroll =
+        serde_json::from_slice(&request[..request.len() - 1]).map_err(io::Error::other)?;
+    let line = serde_json::to_vec(&json!({
+        "op":"registry_enroll",
+        "token":enroll.token,
+        "device_id":enroll.device_id,
+        "device_name":enroll.device_name,
+        "membership_csr":enroll.membership_csr,
+        "inner_csr":enroll.inner_csr
+    }))
+    .map_err(io::Error::other)?;
+    let mut response = handle_registry_request(&line, &registry, &pki)?;
+    response.push(b'\n');
+    channel.write_all(&response).await?;
+    channel.flush().await?;
+    Ok(())
 }
 
 fn read_der(path: &Path) -> io::Result<Vec<u8>> {
@@ -467,8 +518,9 @@ pub fn serve(
             .map(|dir| Pki::open(&dir).map(|value| Arc::new(StdMutex::new(value))))
             .transpose()
             .map_err(io::Error::other)?;
-        let (relay_address, relay_task) = if let Some(options) = relay_options {
-            let certificate = CertificateDer::from(read_der(&options.certificate)?);
+        let (relay_address, relay_task, enroll_task) = if let Some(options) = relay_options {
+            let certificate_bytes = read_der(&options.certificate)?;
+            let certificate = CertificateDer::from(certificate_bytes.clone());
             let root = CertificateDer::from(read_der(&options.root)?);
             let endpoint = Endpoint::new_with_peers(
                 Role::Server,
@@ -494,9 +546,40 @@ pub fn serve(
             .map_err(|error| io::Error::other(error.to_string()))?;
             let address = relay.local_addr()?.to_string();
             let task = tokio::spawn(relay.serve());
-            (Some(address), Some(task))
+            let enroll_task = if let Some(bind) = options.enroll_bind {
+                if !bind.ip().is_loopback() && !options.allow_public {
+                    return Err(io::Error::other("enrollment bind requires --relay-allow-public"));
+                }
+                let endpoint = EnrollmentServerEndpoint::new(
+                    Role::Server,
+                    &options.identity_dir,
+                    vec![CertificateDer::from(certificate_bytes)],
+                )
+                .map_err(|error| io::Error::other(error.to_string()))?;
+                let endpoint = Arc::new(endpoint);
+                let listener = TcpListener::bind(bind).await?;
+                let registry = Arc::clone(&registry);
+                let pki = pki.clone();
+                Some(tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let endpoint = Arc::clone(&endpoint);
+                        let registry = Arc::clone(&registry);
+                        let pki = pki.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_enrollment_connection(stream, endpoint, registry, pki)
+                                .await;
+                        });
+                    }
+                }))
+            } else {
+                None
+            };
+            (Some(address), Some(task), enroll_task)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let started = Instant::now();
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
@@ -547,6 +630,10 @@ pub fn serve(
             }
         }
         if let Some(task) = relay_task {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = enroll_task {
             task.abort();
             let _ = task.await;
         }

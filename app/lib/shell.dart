@@ -194,6 +194,26 @@ class _SettingsPanelState extends State<SettingsPanel> {
     }
   }
 
+  Future<void> enrollAgent() async {
+    try {
+      final ok = await widget.api.enrollDevice();
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Device enrollment was rejected or unavailable.'),
+          ),
+        );
+      }
+      await refreshAgent();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Device enrollment failed.')),
+        );
+      }
+    }
+  }
+
   Future<void> toggleAgent() async {
     try {
       if (_agentRunning == true) {
@@ -236,6 +256,15 @@ class _SettingsPanelState extends State<SettingsPanel> {
         onSelectionChanged: (values) => onMode(values.single),
       ),
       const SizedBox(height: 24),
+      ListTile(
+        leading: const Icon(Icons.verified_user_outlined),
+        title: const Text('Device enrollment'),
+        subtitle: const Text('Uses device-enroll.json in app storage'),
+        trailing: OutlinedButton(
+          onPressed: enrollAgent,
+          child: const Text('Enroll'),
+        ),
+      ),
       ListTile(
         leading: const Icon(Icons.person_search),
         title: const Text('Device agent'),
