@@ -15,6 +15,12 @@ Record API level, ABI, service type, method, outcome and sanitized failure categ
 
 Verified Home, Devices, Settings and Diagnostics on a physical phone. Dark mode survived exiting and reopening the activity; System mode was restored after the check. A manual debugging check populated Home with a local match for the current ADB port. These observations do not establish device pairing or internet connectivity to a relay.
 
+## Device agent service and UI entry
+
+`DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust.
+
+The Settings screen now exposes Device agent status and Start/Stop. Without a valid development configuration the start reports that configuration is unavailable. This is only a development entry: no enrollment, host approval or paired-host UI exists yet, and no physical-device service test has been performed.
+
 ## Device agent JNI adapter
 
 `NativeCore.startDeviceAgent` / `stopDeviceAgent` / `deviceAgentRunning` and the Kotlin `DeviceAgent` wrapper manage a process-local `DeviceRuntime`. The development config JSON names the relay address, device id, role-specific key directories, membership/inner DER certificates, trust root, server names and expected SPKI pins; it is an explicit local development input, not enrollment or production provisioning. No Flutter UI or foreground service starts the agent yet.

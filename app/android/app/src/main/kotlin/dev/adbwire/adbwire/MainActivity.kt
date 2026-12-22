@@ -124,6 +124,14 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override fun timerSnapshot(): TimerSnapshot = TimerService.snapshot()
 
+    override fun startDeviceAgent(): Boolean = DeviceAgentService.requestStart(this)
+
+    override fun stopDeviceAgent() {
+        DeviceAgentService.requestStop(this)
+    }
+
+    override fun deviceAgentRunning(): Boolean = DeviceAgent.isRunning()
+
     override suspend fun discover(pairing: Boolean): DiscoveryReport = kotlin.coroutines.suspendCoroutine { continuation ->
         check(active == null && socket == null) { "Discovery is busy" }
         candidate = null

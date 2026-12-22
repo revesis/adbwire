@@ -65,6 +65,14 @@ class FakeDiscovery extends DiscoveryApi {
     reason = TimerReason.appStop;
   }
 
+  bool agentRunning = false;
+  @override
+  Future<bool> startDeviceAgent() async => agentRunning = true;
+  @override
+  Future<void> stopDeviceAgent() async => agentRunning = false;
+  @override
+  Future<bool> deviceAgentRunning() async => agentRunning;
+
   DiscoveryReport report = DiscoveryReport(
     coreVersion: 'test-core',
     seen: 1,

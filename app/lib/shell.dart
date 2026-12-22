@@ -159,7 +159,7 @@ class DevicesPanel extends StatelessWidget {
   );
 }
 
-class SettingsPanel extends StatelessWidget {
+class SettingsPanel extends StatefulWidget {
   const SettingsPanel({
     super.key,
     required this.mode,
@@ -171,6 +171,53 @@ class SettingsPanel extends StatelessWidget {
   final ValueChanged<ThemeMode> onMode;
   final VoidCallback open;
   final DiscoveryApi api;
+
+  @override
+  State<SettingsPanel> createState() => _SettingsPanelState();
+}
+
+class _SettingsPanelState extends State<SettingsPanel> {
+  bool? _agentRunning;
+
+  @override
+  void initState() {
+    super.initState();
+    refreshAgent();
+  }
+
+  Future<void> refreshAgent() async {
+    try {
+      final running = await widget.api.deviceAgentRunning();
+      if (mounted) setState(() => _agentRunning = running);
+    } catch (_) {
+      if (mounted) setState(() => _agentRunning = false);
+    }
+  }
+
+  Future<void> toggleAgent() async {
+    try {
+      if (_agentRunning == true) {
+        await widget.api.stopDeviceAgent();
+      } else if (!await widget.api.startDeviceAgent()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Device agent configuration is unavailable.'),
+            ),
+          );
+        }
+        return;
+      }
+      await refreshAgent();
+    } catch (_) {
+      if (mounted) setState(() => _agentRunning = false);
+    }
+  }
+
+  ThemeMode get mode => widget.mode;
+  ValueChanged<ThemeMode> get onMode => widget.onMode;
+  VoidCallback get open => widget.open;
+  DiscoveryApi get api => widget.api;
 
   @override
   Widget build(BuildContext context) => ListView(
@@ -189,6 +236,15 @@ class SettingsPanel extends StatelessWidget {
         onSelectionChanged: (values) => onMode(values.single),
       ),
       const SizedBox(height: 24),
+      ListTile(
+        leading: const Icon(Icons.person_search),
+        title: const Text('Device agent'),
+        subtitle: Text(_agentRunning == true ? 'Running' : 'Stopped'),
+        trailing: OutlinedButton(
+          onPressed: toggleAgent,
+          child: Text(_agentRunning == true ? 'Stop' : 'Start'),
+        ),
+      ),
       ListTile(
         leading: const Icon(Icons.tune),
         title: const Text('Diagnostics'),

@@ -641,6 +641,9 @@ interface DiscoveryApi {
   fun startTimer()
   fun stopTimer()
   fun timerSnapshot(): TimerSnapshot
+  fun startDeviceAgent(): Boolean
+  fun stopDeviceAgent()
+  fun deviceAgentRunning(): Boolean
   fun networkSnapshot(): NetworkSnapshot
   fun readTheme(): String
   fun saveTheme(mode: String)
@@ -747,6 +750,52 @@ interface DiscoveryApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.timerSnapshot())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.startDeviceAgent$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.startDeviceAgent())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.stopDeviceAgent$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              api.stopDeviceAgent()
+              listOf(null)
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.deviceAgentRunning$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.deviceAgentRunning())
             } catch (exception: Throwable) {
               DiscoveryPigeonUtils.wrapError(exception)
             }

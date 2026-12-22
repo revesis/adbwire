@@ -31,6 +31,35 @@ internal class DebugEndpoint(
         }
     }
 
+    /** Connect a fresh owned socket after revalidating the local interface. */
+    fun connectFreshSocket(): Socket? {
+        val socket = Socket()
+        return try {
+            if (!isLocal()) {
+                socket.close()
+                return null
+            }
+            socket.bind(InetSocketAddress(address, 0))
+            socket.tcpNoDelay = true
+            if (!isLocal()) {
+                socket.close()
+                return null
+            }
+            socket.connect(InetSocketAddress(address, port), 1500)
+            if (!isLocal()) {
+                socket.close()
+                return null
+            }
+            socket
+        } catch (_: IOException) {
+            runCatching { socket.close() }
+            null
+        } catch (_: SecurityException) {
+            runCatching { socket.close() }
+            null
+        }
+    }
+
     // No DNS, proxy, retry, reads, writes, TLS or ADB protocol operations.
     fun connectOnce(socket: Socket, startedAt: Long): TcpResult = try {
         socket.use {

@@ -117,6 +117,9 @@ abstract class DiscoveryApi {
   void startTimer();
   void stopTimer();
   TimerSnapshot timerSnapshot();
+  bool startDeviceAgent();
+  void stopDeviceAgent();
+  bool deviceAgentRunning();
   NetworkSnapshot networkSnapshot();
   String readTheme();
   void saveTheme(String mode);

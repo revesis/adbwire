@@ -1,0 +1,91 @@
+package dev.adbwire.adbwire
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Revalidates a fresh local adbd endpoint through NSD for every stream. */
+internal class LocalDebuggingConnector(context: Context) : LocalAdbConnector {
+    private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val main = Handler(Looper.getMainLooper())
+
+    override fun openLocalAdb(): Int {
+        val probe = Probe()
+        probe.start()
+        val endpoint = try {
+            probe.queue.poll(4500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            null
+        }
+        if (endpoint == null) {
+            probe.finish(null)
+            return -1
+        }
+        val socket = endpoint.connectFreshSocket() ?: return -1
+        return try {
+            val descriptor = ParcelFileDescriptor.fromSocket(socket)
+            socket.close()
+            val fd = descriptor.detachFd()
+            descriptor.close()
+            fd
+        } catch (_: Exception) {
+            runCatching { socket.close() }
+            -1
+        }
+    }
+
+    private inner class Probe {
+        val queue = LinkedBlockingQueue<DebugEndpoint?>()
+        private val finished = AtomicBoolean(false)
+        private val timeout = Runnable { finish(null) }
+
+        private val listener = object : NsdManager.DiscoveryListener {
+            override fun onServiceFound(info: NsdServiceInfo) {
+                val resolver = object : NsdManager.ResolveListener {
+                    override fun onServiceResolved(resolved: NsdServiceInfo) {
+                        val address = resolved.host ?: return
+                        val endpoint = DebugEndpoint(
+                            address, resolved.port, resolved.serviceName, 0
+                        )
+                        if (endpoint.isLocal()) finish(endpoint)
+                    }
+
+                    override fun onResolveFailed(info: NsdServiceInfo, code: Int) = Unit
+                }
+                runCatching { nsd.resolveService(info, resolver) }
+            }
+
+            override fun onStartDiscoveryFailed(type: String, code: Int) = finish(null)
+            override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
+            override fun onDiscoveryStarted(type: String) = Unit
+            override fun onDiscoveryStopped(type: String) = Unit
+            override fun onServiceLost(info: NsdServiceInfo) = Unit
+        }
+
+        fun start() {
+            main.post {
+                try {
+                    nsd.discoverServices("_adb-tls-connect._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+                } catch (_: RuntimeException) {
+                    finish(null)
+                }
+            }
+            main.postDelayed(timeout, 4000)
+        }
+
+        fun finish(endpoint: DebugEndpoint?) {
+            if (!finished.compareAndSet(false, true)) return
+            queue.offer(endpoint)
+            main.post {
+                main.removeCallbacks(timeout)
+                runCatching { nsd.stopServiceDiscovery(listener) }
+            }
+        }
+    }
+}
