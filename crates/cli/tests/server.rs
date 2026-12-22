@@ -8,7 +8,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::tempdir;
 
@@ -75,6 +75,8 @@ fn shutdown_cleanup_restart_and_persistence() {
             ("run/admin.sock", 0o600),
             ("data", 0o700),
             ("data/adbwire.db", 0o600),
+            ("data/registry", 0o700),
+            ("data/registry/registry.db", 0o600),
         ] {
             assert_eq!(
                 fs::metadata(root.join(file)).unwrap().permissions().mode() & 0o777,
@@ -101,6 +103,68 @@ fn shutdown_cleanup_restart_and_persistence() {
         assert!(!root.join("run/admin.sock").exists());
         assert_eq!(status(root)["error"], "admin");
     }
+}
+
+fn admin_json(root: &Path, args: &[&str]) -> (bool, serde_json::Value) {
+    let mut command = Command::new(BIN);
+    command.arg("admin").args(args).arg("--json");
+    command.arg("--runtime-dir").arg(root.join("run"));
+    let out = command.output().unwrap();
+    assert!(out.stderr.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], out.status.success());
+    (out.status.success(), json)
+}
+
+fn decode_hex(value: &str) -> Vec<u8> {
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
+        .collect()
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn admin_socket_manages_registry_invitations_and_revocation() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let server = start(root);
+
+    let (ok, invite) = admin_json(root, &["invite", "--role", "bridge", "--ttl", "60"]);
+    assert!(ok);
+    assert_eq!(invite["role"], "bridge");
+    let token_hex = invite["token"].as_str().unwrap();
+    assert_eq!(token_hex.len(), 64);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 1;
+    let token =
+        adbwire_registry::EnrollmentToken::from_bytes(decode_hex(token_hex).try_into().unwrap());
+    let peer = vec![0xef; 44];
+    let mut registry = adbwire_registry::Registry::open(&root.join("data/registry")).unwrap();
+    registry.redeem(&token, &peer, now).unwrap();
+    drop(registry);
+
+    let (ok, list) = admin_json(root, &["list"]);
+    assert!(ok);
+    assert_eq!(list["members"][0]["peer_spki"], encode_hex(&peer));
+    assert_eq!(list["members"][0]["revoked"], false);
+
+    let peer_hex = encode_hex(&peer);
+    let (ok, revoked) = admin_json(root, &["revoke", "--peer-spki", &peer_hex]);
+    assert!(ok);
+    assert_eq!(revoked["revoked"], true);
+
+    let (_, list) = admin_json(root, &["list"]);
+    assert_eq!(list["members"][0]["revoked"], true);
+    assert_eq!(status(root)["status"]["relay_active"], false);
+    drop(server);
 }
 
 #[test]

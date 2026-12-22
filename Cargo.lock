@@ -104,6 +104,7 @@ name = "adbwire-server"
 version = "0.0.1-dev"
 dependencies = [
  "adbwire-config",
+ "adbwire-registry",
  "rusqlite",
  "rustix",
  "serde",

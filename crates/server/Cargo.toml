@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 adbwire-config = { path = "../config" }
+adbwire-registry = { path = "../registry" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time", "signal", "net", "io-util", "macros"] }

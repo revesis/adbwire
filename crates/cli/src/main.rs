@@ -111,6 +111,35 @@ enum AdminCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Create a registry invitation through the private admin socket.
+    Invite {
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        role: RegistryRole,
+        #[arg(long)]
+        device_id: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List registry members through the private admin socket.
+    List {
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a registry member through the private admin socket.
+    Revoke {
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        peer_spki: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -219,6 +248,43 @@ fn registry_role(kind: MemberKind) -> &'static str {
     }
 }
 
+fn admin_call(
+    runtime_dir: Option<PathBuf>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, Failure> {
+    let path = runtime_path(runtime_dir)?;
+    let mut request =
+        serde_json::to_vec(&payload).map_err(|_| Failure("admin", "invalid request".into()))?;
+    request.push(b'\n');
+    let response = adbwire_server::admin_request(&path, &request, 64 * 1024)
+        .map_err(|error| Failure("admin", error.to_string()))?;
+    let value: serde_json::Value = serde_json::from_slice(&response)
+        .map_err(|_| Failure("admin", "invalid admin response".into()))?;
+    if value.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        let message = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("registry request failed");
+        return Err(Failure("admin", message.into()));
+    }
+    Ok(value)
+}
+
+fn parse_device(value: &str) -> Result<Enrollment, Failure> {
+    let bytes = decode_hex(value, 32)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or_else(|| {
+            Failure(
+                "registry_args",
+                "device id must be 64 hexadecimal characters".into(),
+            )
+        })?;
+    let bytes: [u8; 32] = bytes.try_into().unwrap();
+    let device = adbwire_registry::DeviceId::from_bytes(bytes)
+        .map_err(|_| Failure("registry_args", "device id must not be all zero".into()))?;
+    Ok(Enrollment::Device(device))
+}
+
 fn run_registry(command: RegistryCommand) -> Result<(), Failure> {
     match command {
         RegistryCommand::Invite {
@@ -242,21 +308,7 @@ fn run_registry(command: RegistryCommand) -> Result<(), Failure> {
                         "device invitations require --device-id".into(),
                     ));
                 }
-                (RegistryRole::Device, Some(value)) => {
-                    let bytes = decode_hex(&value, 32)
-                        .filter(|bytes| bytes.len() == 32)
-                        .ok_or_else(|| {
-                            Failure(
-                                "registry_args",
-                                "device id must be 64 hexadecimal characters".into(),
-                            )
-                        })?;
-                    let bytes: [u8; 32] = bytes.try_into().unwrap();
-                    let device = adbwire_registry::DeviceId::from_bytes(bytes).map_err(|_| {
-                        Failure("registry_args", "device id must not be all zero".into())
-                    })?;
-                    Enrollment::Device(device)
-                }
+                (RegistryRole::Device, Some(value)) => parse_device(&value)?,
             };
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -399,19 +451,114 @@ fn run(cmd: Command) -> Result<(), Failure> {
             adbwire_server::serve(server, cfg.mode, &runtime_path(runtime_dir)?, &data_dir)
                 .map_err(|e| Failure("server", e.to_string()))
         }
-        Command::Admin(AdminCommand::Status { runtime_dir, json }) => {
-            let status = adbwire_server::status(&runtime_path(runtime_dir)?)
-                .map_err(|e| Failure("admin", e.to_string()))?;
-            if json {
-                println!("{}", json!({"ok":true, "status":status}));
-            } else {
-                println!(
-                    "Local management: ready\nRelay: inactive\nPID: {}\nUptime: {}s\nStarts: {}",
-                    status.pid, status.uptime_secs, status.starts
-                );
+        Command::Admin(command) => match command {
+            AdminCommand::Status { runtime_dir, json } => {
+                let status = adbwire_server::status(&runtime_path(runtime_dir)?)
+                    .map_err(|e| Failure("admin", e.to_string()))?;
+                if json {
+                    println!("{}", json!({"ok":true, "status":status}));
+                } else {
+                    println!(
+                        "Local management: ready\nRelay: inactive\nPID: {}\nUptime: {}s\nStarts: {}",
+                        status.pid, status.uptime_secs, status.starts
+                    );
+                }
+                Ok(())
             }
-            Ok(())
-        }
+            AdminCommand::Invite {
+                runtime_dir,
+                role,
+                device_id,
+                ttl,
+                json: json_output,
+            } => {
+                let device = match (role, device_id) {
+                    (RegistryRole::Bridge, None) => Ok(None),
+                    (RegistryRole::Bridge, Some(_)) => Err(Failure(
+                        "registry_args",
+                        "bridge invitations must not include --device-id".into(),
+                    )),
+                    (RegistryRole::Device, None) => Err(Failure(
+                        "registry_args",
+                        "device invitations require --device-id".into(),
+                    )),
+                    (RegistryRole::Device, Some(value)) => {
+                        parse_device(&value).map(|enrollment| match enrollment {
+                            Enrollment::Device(device) => Some(encode_hex(device.as_bytes())),
+                            Enrollment::Bridge => None,
+                        })
+                    }
+                }?;
+                let value = admin_call(
+                    runtime_dir,
+                    json!({"op":"registry_invite","role":role.name(),"device_id":device,"ttl":ttl}),
+                )?;
+                if json_output {
+                    println!("{value}");
+                } else {
+                    let token = value["token"].as_str().unwrap_or("");
+                    println!(
+                        "Role: {}\nToken: {}\nTTL: {ttl}s\nThis token is shown once and stored only as a hash.",
+                        role.name(),
+                        token
+                    );
+                }
+                Ok(())
+            }
+            AdminCommand::List {
+                runtime_dir,
+                json: json_output,
+            } => {
+                let value = admin_call(runtime_dir, json!({"op":"registry_list"}))?;
+                if json_output {
+                    println!("{value}");
+                } else {
+                    let members = value["members"].as_array().cloned().unwrap_or_default();
+                    if members.is_empty() {
+                        println!("No registered members.");
+                    } else {
+                        for member in members {
+                            println!(
+                                "{} {} {} {}",
+                                member["role"].as_str().unwrap_or("-"),
+                                member["peer_spki"].as_str().unwrap_or("-"),
+                                member["device_id"].as_str().unwrap_or("-"),
+                                if member["revoked"].as_bool().unwrap_or(false) {
+                                    "revoked"
+                                } else {
+                                    "active"
+                                }
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            AdminCommand::Revoke {
+                runtime_dir,
+                peer_spki,
+                json: json_output,
+            } => {
+                let peer_spki = decode_hex(&peer_spki, 4096)
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| {
+                        Failure(
+                            "registry_args",
+                            "peer SPKI must be hex encoded and at most 4096 bytes".into(),
+                        )
+                    })?;
+                let value = admin_call(
+                    runtime_dir,
+                    json!({"op":"registry_revoke","peer_spki":encode_hex(&peer_spki)}),
+                )?;
+                if json_output {
+                    println!("{value}");
+                } else {
+                    println!("Revoked member: {}", encode_hex(&peer_spki));
+                }
+                Ok(())
+            }
+        },
         Command::Registry(command) => run_registry(command),
         Command::Config(ConfigCommand::Example { role }) => {
             print!(
@@ -453,6 +600,9 @@ fn main() -> ExitCode {
         &cmd,
         Command::Identity { json: true, .. }
             | Command::Admin(AdminCommand::Status { json: true, .. })
+            | Command::Admin(AdminCommand::Invite { json: true, .. })
+            | Command::Admin(AdminCommand::List { json: true, .. })
+            | Command::Admin(AdminCommand::Revoke { json: true, .. })
             | Command::Config(ConfigCommand::Check { json: true, .. })
             | Command::Registry(RegistryCommand::Invite { json: true, .. })
             | Command::Registry(RegistryCommand::List { json: true, .. })

@@ -26,9 +26,9 @@ Omit both runtime arguments to use `$XDG_RUNTIME_DIR/adbwire` when XDG_RUNTIME_D
 
 A successful query exits 0 and returns `ok: true` plus a `status` object. The PID, uptime and startup counter describe the local service. The mode and limits come from the configuration. **relay_active is false**: this is not a test of transport or ADB connectivity. A failed query exits 1; with `--json`, read the error from stdout.
 
-The process creates private directories (0700) and refuses leaf symlinks, foreign owners and group or other permissions. The socket and SQLite file are mode 0600. The runtime directory lock excludes a second instance using the same directory. A refused stale socket can be reclaimed on restart. The database stores only a startup counter; no identities, access grants or payloads are persisted.
+The process creates private directories (0700) and refuses leaf symlinks, foreign owners and group or other permissions. The socket and SQLite file are mode 0600. The runtime directory lock excludes a second instance using the same directory. A refused stale socket can be reclaimed on restart. The startup database stores only a startup counter. The service also opens the [membership registry](registry.md) under `data/registry` (directory 0700, database 0600) and serves local invite/list/revoke requests over the same private admin socket. Raw invitation tokens are returned to the CLI once and never stored.
 
-The local protocol accepts a fixed `status/1` line and replies with a JSON status object followed by EOF. Clients check the peer UID and API version. The service limits concurrent requests to 16 and applies a two-second deadline. This is a development interface, not a remote API.
+The local protocol accepts the fixed `status/1` line or one bounded JSON registry request line. Supported operations are `registry_invite`, `registry_list` and `registry_revoke`, invoked through `adbwire admin invite|list|revoke`. Clients check the peer UID and API version; responses are bounded to 64 KiB. The service limits concurrent requests to 16 and applies a two-second deadline. This is a development interface, not a remote API.
 
 ## Container scope
 

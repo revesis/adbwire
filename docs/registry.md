@@ -17,7 +17,7 @@ Two tables are stored:
 
 `Registry::revoke` marks a registered peer revoked while retaining its record. `Registry::membership` builds an `adbwire_route::Membership` allowlist from active records only, so revoked and unregistered peers are excluded from the next allowlist supplied to `Endpoint::new_with_peers` or `Endpoint::accept_async_with_peers`. `revision` increments on successful redemption and effective revocation so a running loopback relay can detect changes. `members` lists active and revoked records. `prune_expired` removes expired invitations.
 
-The [loopback relay](relay.md) now reads the registry for each accepted connection and polls the revision to close pending and active routes of revoked members. Enrollment over a network, certificate issuance and rotation, a private admin socket/API, live TLS certificate revocation and production trust-curve choices remain unimplemented.
+The [loopback relay](relay.md) now reads the registry for each accepted connection and polls the revision to close pending and active routes of revoked members. Enrollment over a network, certificate issuance and rotation, live TLS certificate revocation and production trust-curve choices remain unimplemented. The loopback relay is still a library used by host tests rather than a listener started by `adbwire server`.
 
 ## Local management commands
 
@@ -29,6 +29,16 @@ adbwire registry invite --dir DIR --role device --device-id HEX64 --ttl 300 --js
 adbwire registry list --dir DIR --json
 adbwire registry revoke --dir DIR --peer-spki HEX --json
 ~~~
+
+The same operations are available through the private Unix admin socket of a running `adbwire server`:
+
+~~~sh
+adbwire admin invite --runtime-dir DIR --role bridge --ttl 300 --json
+adbwire admin list --runtime-dir DIR --json
+adbwire admin revoke --runtime-dir DIR --peer-spki HEX --json
+~~~
+
+These commands send one bounded JSON request over the owner-only admin socket; they do not access SQLite directly. The direct `adbwire registry` commands remain available for offline local administration.
 
 The invitation token is printed once on stdout and stored only as its hash. Treat it as a one-time bearer secret. The device role requires a 64-character hexadecimal nonzero device identifier. CLI redemption is intentionally absent until an authenticated enrollment transport exists.
 

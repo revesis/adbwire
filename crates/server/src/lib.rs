@@ -1,5 +1,6 @@
 //! Local control plane only. No relay transport is started here.
 use adbwire_config::{Mode, Server};
+use adbwire_registry::{DeviceId, Enrollment, MemberKind, Registry};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -8,7 +9,8 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -20,7 +22,58 @@ use tokio::{
 
 const REQUEST: &[u8] = b"status/1\n";
 const DEADLINE: Duration = Duration::from_secs(2);
+const MAX_REQUEST: usize = 4096;
 const SOCKET: &str = "admin.sock";
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum RegistryRequest {
+    #[serde(rename = "registry_invite")]
+    Invite {
+        role: RegistryRole,
+        #[serde(default)]
+        device_id: Option<String>,
+        ttl: u64,
+    },
+    #[serde(rename = "registry_list")]
+    List,
+    #[serde(rename = "registry_revoke")]
+    Revoke { peer_spki: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RegistryRole {
+    Bridge,
+    Device,
+}
+
+fn decode_hex(value: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    if value.is_empty() || !value.len().is_multiple_of(2) || value.len() / 2 > max_bytes {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        output.push(((high << 4) | low) as u8);
+    }
+    Some(output)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(output, "{byte:02x}").unwrap();
+    }
+    output
+}
+
+fn registry_error(error: adbwire_registry::Error) -> serde_json::Value {
+    json!({"ok":false,"error":error.code(),"message":error.to_string()})
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
@@ -116,6 +169,120 @@ impl Drop for AdminSocket {
     }
 }
 
+fn handle_registry_request(line: &[u8], registry: &StdMutex<Registry>) -> io::Result<Vec<u8>> {
+    let request: RegistryRequest = serde_json::from_slice(line)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid request"))?;
+    let response = match request {
+        RegistryRequest::Invite {
+            role,
+            device_id,
+            ttl,
+        } => {
+            let enrollment = match (role, device_id) {
+                (RegistryRole::Bridge, None) => Ok(Enrollment::Bridge),
+                (RegistryRole::Bridge, Some(_)) => Err((
+                    "registry_args",
+                    "bridge invitations must not include device_id",
+                )),
+                (RegistryRole::Device, None) => {
+                    Err(("registry_args", "device invitations require device_id"))
+                }
+                (RegistryRole::Device, Some(value)) => decode_hex(&value, 32)
+                    .filter(|bytes| bytes.len() == 32)
+                    .ok_or((
+                        "registry_args",
+                        "device id must be 64 hexadecimal characters",
+                    ))
+                    .and_then(|bytes| {
+                        let bytes: [u8; 32] = bytes.try_into().unwrap();
+                        DeviceId::from_bytes(bytes)
+                            .map(Enrollment::Device)
+                            .map_err(|_| ("registry_args", "device id must not be all zero"))
+                    }),
+            };
+            match enrollment {
+                Ok(enrollment) => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| io::Error::other("clock"))?
+                        .as_secs();
+                    let mut registry = registry
+                        .lock()
+                        .map_err(|_| io::Error::other("registry state"))?;
+                    match registry.create_invite(enrollment, now, ttl) {
+                        Ok(token) => {
+                            let role = match enrollment {
+                                Enrollment::Bridge => "bridge",
+                                Enrollment::Device(_) => "device",
+                            };
+                            let device = match enrollment {
+                                Enrollment::Bridge => None,
+                                Enrollment::Device(device) => Some(encode_hex(device.as_bytes())),
+                            };
+                            json!({
+                                "ok":true,"role":role,
+                                "token":encode_hex(token.as_bytes()),
+                                "device_id":device,"ttl":ttl,
+                                "expires":now.saturating_add(ttl)
+                            })
+                        }
+                        Err(error) => registry_error(error),
+                    }
+                }
+                Err((code, message)) => json!({"ok":false,"error":code,"message":message}),
+            }
+        }
+        RegistryRequest::List => {
+            let registry = registry
+                .lock()
+                .map_err(|_| io::Error::other("registry state"))?;
+            match registry.members() {
+                Ok(members) => {
+                    let entries: Vec<_> = members
+                        .iter()
+                        .map(|member| {
+                            let device = match member.kind {
+                                MemberKind::Bridge => None,
+                                MemberKind::Device(device) => Some(encode_hex(device.as_bytes())),
+                            };
+                            let role = match member.kind {
+                                MemberKind::Bridge => "bridge",
+                                MemberKind::Device(_) => "device",
+                            };
+                            json!({"peer_spki":encode_hex(&member.peer_spki),
+                                "role":role,"device_id":device,"revoked":member.revoked})
+                        })
+                        .collect();
+                    json!({"ok":true,"members":entries})
+                }
+                Err(error) => registry_error(error),
+            }
+        }
+        RegistryRequest::Revoke { peer_spki } => {
+            let peer_spki = decode_hex(&peer_spki, 4096)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or((
+                    "registry_args",
+                    "peer SPKI must be hex encoded and at most 4096 bytes",
+                ));
+            match peer_spki {
+                Ok(peer_spki) => {
+                    let mut registry = registry
+                        .lock()
+                        .map_err(|_| io::Error::other("registry state"))?;
+                    match registry.revoke(&peer_spki) {
+                        Ok(()) => json!({"ok":true,"revoked":true,
+                            "peer_spki":encode_hex(&peer_spki)}),
+                        Err(error) => registry_error(error),
+                    }
+                }
+                Err((code, message)) => json!({"ok":false,"error":code,"message":message}),
+            }
+        }
+    };
+    serde_json::to_vec(&response).map_err(io::Error::other)
+}
+
 fn record_start(data: &Path) -> io::Result<i64> {
     private_dir(data, true)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -143,6 +310,9 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
         let mut interrupt = signal(SignalKind::interrupt())?;
         let socket = AdminSocket::bind(runtime).await?;
         let starts = record_start(data)?;
+        let registry = Arc::new(StdMutex::new(
+            Registry::open(&data.join("registry")).map_err(io::Error::other)?,
+        ));
         let started = Instant::now();
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
         eprintln!("{}", json!({"event":"ready","relay_active":false,"starts":starts}));
@@ -153,19 +323,34 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
                 incoming = socket.listener.accept() => {
                     let (mut peer, _) = incoming?;
                     let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                    let registry = Arc::clone(&registry);
                     tokio::spawn(async move {
                         let _permit = permit;
                         let _ = timeout(DEADLINE, async {
-                            let mut request = [0; REQUEST.len()];
-                            peer.read_exact(&mut request).await?;
-                            if request != REQUEST { return Ok(()); }
-                            let status = Status {
-                                api_version: 1, version: env!("CARGO_PKG_VERSION").into(),
-                                pid: std::process::id(), uptime_secs: started.elapsed().as_secs(),
-                                starts, relay_active: false, configured_mode: mode,
-                                max_sessions: server.max_sessions.get(), max_devices: server.max_devices.get(),
-                            };
-                            peer.write_all(&serde_json::to_vec(&status)?).await
+                            let mut request = Vec::with_capacity(MAX_REQUEST);
+                            let mut chunk = [0u8; 1024];
+                            while request.len() < MAX_REQUEST && !request.contains(&b'\n') {
+                                let read = peer.read(&mut chunk).await?;
+                                if read == 0 {
+                                    break;
+                                }
+                                request.extend_from_slice(&chunk[..read]);
+                            }
+                            if request == REQUEST {
+                                let status = Status {
+                                    api_version: 1, version: env!("CARGO_PKG_VERSION").into(),
+                                    pid: std::process::id(), uptime_secs: started.elapsed().as_secs(),
+                                    starts, relay_active: false, configured_mode: mode,
+                                    max_sessions: server.max_sessions.get(), max_devices: server.max_devices.get(),
+                                };
+                                return peer.write_all(&serde_json::to_vec(&status)?).await;
+                            }
+                            if request.len() > MAX_REQUEST || !request.ends_with(b"\n") {
+                                return Ok(());
+                            }
+                            let line = &request[..request.len() - 1];
+                            let response = handle_registry_request(line, &registry)?;
+                            peer.write_all(&response).await
                         }).await;
                     });
                 }
@@ -177,7 +362,7 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
     })
 }
 
-pub fn status(directory: &Path) -> io::Result<Status> {
+pub fn admin_request(directory: &Path, request: &[u8], limit: u64) -> io::Result<Vec<u8>> {
     private_dir(directory, false)?;
     let path = directory.join(SOCKET);
     if !fs::symlink_metadata(&path)?.file_type().is_socket() {
@@ -198,18 +383,29 @@ pub fn status(directory: &Path) -> io::Result<Status> {
                         "unexpected server owner",
                     ));
                 }
-                peer.write_all(REQUEST).await?;
+                peer.write_all(request).await?;
                 let mut buf = Vec::new();
-                peer.take(4097).read_to_end(&mut buf).await?;
-                let status: Status = serde_json::from_slice(&buf).map_err(io::Error::other)?;
-                if buf.len() > 4096 || status.api_version != 1 {
+                peer.take(limit + 1).read_to_end(&mut buf).await?;
+                if buf.len() as u64 > limit {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid admin response",
                     ));
                 }
-                Ok(status)
+                Ok(buf)
             })
             .await?
         })
+}
+
+pub fn status(directory: &Path) -> io::Result<Status> {
+    let buf = admin_request(directory, REQUEST, 4096)?;
+    let status: Status = serde_json::from_slice(&buf).map_err(io::Error::other)?;
+    if status.api_version != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid admin response",
+        ));
+    }
+    Ok(status)
 }
