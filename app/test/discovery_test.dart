@@ -1,0 +1,458 @@
+import 'dart:async';
+
+import 'package:adbwire/discovery.g.dart';
+import 'package:adbwire/main.dart';
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class FakeDiscovery extends DiscoveryApi {
+  String theme = 'system';
+  @override
+  Future<String> readTheme() async => theme;
+  @override
+  Future<void> saveTheme(String mode) async {
+    theme = mode;
+  }
+
+  @override
+  Future<String> buildInfo() async => 'Android test · Rust test';
+
+  NetworkSnapshot link = NetworkSnapshot(
+    link: LinkType.wifi,
+    ipv4: true,
+    ipv6: true,
+    validated: true,
+    metered: false,
+    generation: 1,
+  );
+  Completer<NetworkSnapshot>? waitingNetwork;
+  Completer<DiscoveryReport>? waitingDiscovery;
+  int tcpCalls = 0;
+  TcpResult outcome = TcpResult.connected;
+  @override
+  Future<TcpResult> checkLocalDebugging() async {
+    tcpCalls++;
+    return outcome;
+  }
+
+  String? failure;
+  int discoveryCalls = 0;
+
+  @override
+  Future<NetworkSnapshot> networkSnapshot() async {
+    if (waitingNetwork != null) return waitingNetwork!.future;
+    return link;
+  }
+
+  bool switchDuringProbe = false;
+  int ticks = -1;
+  @override
+  Future<TimerSnapshot> timerSnapshot() async => TimerSnapshot(
+    phase: ticks < 0 ? TimerPhase.stopped : TimerPhase.running,
+    reason: reason,
+    ticks: ticks < 0 ? 0 : ticks,
+  );
+  TimerReason reason = TimerReason.none;
+  @override
+  Future<void> startTimer() async {
+    ticks = 0;
+  }
+
+  @override
+  Future<void> stopTimer() async {
+    ticks = -1;
+    reason = TimerReason.appStop;
+  }
+
+  DiscoveryReport report = DiscoveryReport(
+    coreVersion: 'test-core',
+    seen: 1,
+    resolved: true,
+    localPort: 12345,
+  );
+
+  @override
+  Future<DiscoveryReport> discover(bool pairing) async {
+    discoveryCalls++;
+    if (failure != null) {
+      throw PlatformException(code: failure!, message: 'private native detail');
+    }
+    if (waitingDiscovery != null) return waitingDiscovery!.future;
+    if (pairing) throw StateError('unavailable');
+    if (switchDuringProbe) {
+      link = NetworkSnapshot(
+        link: LinkType.cellular,
+        ipv4: false,
+        ipv6: true,
+        validated: false,
+        metered: true,
+        generation: 2,
+      );
+    }
+    return report;
+  }
+}
+
+Future<void> openDiagnostics(WidgetTester tester, FakeDiscovery api) async {
+  await tester.pumpWidget(ProbeApp(api: api));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Open diagnostics'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> openTcpDialog(WidgetTester tester, FakeDiscovery api) async {
+  await openDiagnostics(tester, api);
+  expect(find.text('Test local TCP'), findsNothing);
+  await tester.tap(find.text('Check debugging discovery'));
+  await tester.pumpAndSettle();
+  await tester.ensureVisible(find.text('Test local TCP'));
+  await tester.tap(find.text('Test local TCP'));
+  await tester.pumpAndSettle();
+  expect(api.tcpCalls, 0);
+}
+
+void main() {
+  testWidgets('TCP confirmation is explicit and consumes the candidate', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await openTcpDialog(tester, api);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(api.tcpCalls, 0);
+    await tester.tap(find.text('Test local TCP'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect once'));
+    await tester.pumpAndSettle();
+    expect(api.tcpCalls, 1);
+    expect(
+      find.textContaining('Connected and closed · port 12345'),
+      findsOneWidget,
+    );
+    expect(find.text('Test local TCP'), findsNothing);
+  });
+
+  testWidgets('network loss during confirmation prevents any TCP attempt', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await openTcpDialog(tester, api);
+    final events = tester.state(find.byType(DiscoveryPage)) as NetworkEvents;
+    events.changed(null);
+    await tester.tap(find.text('Connect once'));
+    await tester.pumpAndSettle();
+    expect(api.tcpCalls, 0);
+    expect(find.text('Test local TCP'), findsNothing);
+  });
+
+  testWidgets('stale revalidation is never retried automatically', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()..outcome = TcpResult.stale;
+    await openTcpDialog(tester, api);
+    await tester.tap(find.text('Connect once'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Candidate expired or changed'), findsOneWidget);
+    expect(api.tcpCalls, 1);
+    expect(find.text('Test local TCP'), findsNothing);
+  });
+
+  testWidgets('local match never claims TCP reachability', (tester) async {
+    final api = FakeDiscovery();
+    await openDiagnostics(tester, api);
+    expect(api.discoveryCalls, 0);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('port 12345'), findsOneWidget);
+    expect(find.text('TCP reachability · Not tested'), findsOneWidget);
+    expect(api.discoveryCalls, 1);
+    for (final invalid in [0, -1, 65536]) {
+      api.report.localPort = invalid;
+      await tester.tap(find.text('Check debugging discovery'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Local address match'), findsNothing);
+    }
+  });
+
+  testWidgets('native errors are specific and never expose native details', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await openDiagnostics(tester, api);
+    for (final item in {
+      'discovery-denied': 'Android denied local discovery access.',
+      'discovery-timeout': 'Discovery timed out. Try again.',
+      'other': 'Discovery failed. Check network access and try again.',
+    }.entries) {
+      api.failure = item.key;
+      await tester.tap(find.text('Check debugging discovery'));
+      await tester.pumpAndSettle();
+      expect(find.text(item.value), findsOneWidget);
+      expect(find.textContaining('private native'), findsNothing);
+    }
+  });
+
+  testWidgets('timeout releases UI and late reply cannot replace retry', (
+    tester,
+  ) async {
+    final old = Completer<DiscoveryReport>();
+    final api = FakeDiscovery()..waitingDiscovery = old;
+    await openDiagnostics(tester, api);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pump();
+    await tester.tap(find.text('Check pairing discovery'));
+    expect(api.discoveryCalls, 1);
+    await tester.pump(const Duration(seconds: 7));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Discovery timed out'), findsOneWidget);
+    api.waitingDiscovery = null;
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    old.complete(
+      DiscoveryReport(
+        coreVersion: 'late',
+        seen: 1,
+        resolved: true,
+        localPort: 45678,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('port 12345'), findsOneWidget);
+    expect(find.textContaining('45678'), findsNothing);
+  });
+
+  testWidgets(
+    'paused activity discards a late result even on the same network',
+    (tester) async {
+      final api = FakeDiscovery()
+        ..waitingDiscovery = Completer<DiscoveryReport>();
+      await openDiagnostics(tester, api);
+      await tester.tap(find.text('Check debugging discovery'));
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      api.waitingDiscovery!.complete(api.report);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('12345'), findsNothing);
+      expect(find.text('App paused. Check again.'), findsOneWidget);
+      expect(api.discoveryCalls, 1);
+    },
+  );
+
+  testWidgets('monitor restart does not imply a physical network switch', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await openDiagnostics(tester, api);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('12345'), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    api.link.generation++;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('App paused. Check again.'), findsOneWidget);
+    expect(find.textContaining('12345'), findsNothing);
+    expect(api.discoveryCalls, 1);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('12345'), findsOneWidget);
+  });
+
+  testWidgets('loss of observation invalidates even the same generation', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..waitingDiscovery = Completer<DiscoveryReport>();
+    await openDiagnostics(tester, api);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pump();
+    final events = tester.state(find.byType(DiscoveryPage)) as NetworkEvents;
+    events.changed(null);
+    await tester.pumpAndSettle();
+    expect(find.text('Network status unavailable'), findsOneWidget);
+    events.changed(api.link);
+    api.waitingDiscovery!.complete(api.report);
+    await tester.pumpAndSettle();
+    expect(find.text('Network changed. Check again.'), findsOneWidget);
+    expect(find.textContaining('12345'), findsNothing);
+  });
+
+  testWidgets('network recheck timeout discards the candidate', (tester) async {
+    final api = FakeDiscovery();
+    await openDiagnostics(tester, api);
+    api.waitingNetwork = Completer<NetworkSnapshot>();
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('Network status unavailable'), findsOneWidget);
+    expect(find.textContaining('12345'), findsNothing);
+    api.waitingNetwork!.complete(api.link);
+    await tester.pumpAndSettle();
+    expect(find.text('Network status unavailable'), findsOneWidget);
+  });
+
+  testWidgets('navigation, saved appearance and honest device state', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    expect(find.text('Local diagnostics'), findsOneWidget);
+    await tester.tap(find.text('Devices'));
+    await tester.pumpAndSettle();
+    expect(find.text('No paired hosts'), findsOneWidget);
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Dark'));
+    await tester.pumpAndSettle();
+    expect(api.theme, 'dark');
+    await tester.tap(find.text('Diagnostics'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Appearance'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.dark,
+    );
+  });
+
+  testWidgets('home shows only the last debugging check', (tester) async {
+    await openDiagnostics(tester, FakeDiscovery());
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('port 12345'), findsOneWidget);
+  });
+  testWidgets('a new default network invalidates the displayed port', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await openDiagnostics(tester, api);
+    await tester.pumpAndSettle();
+    expect(find.text('Wi-Fi · IPv4 + IPv6'), findsOneWidget);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('12345'), findsOneWidget);
+    api.link = NetworkSnapshot(
+      link: LinkType.offline,
+      ipv4: false,
+      ipv6: false,
+      validated: false,
+      metered: false,
+      generation: 2,
+    );
+    await tester.tap(find.byTooltip('Refresh network status'));
+    await tester.pumpAndSettle();
+    expect(find.text('No default network'), findsOneWidget);
+    expect(find.textContaining('12345'), findsNothing);
+  });
+
+  testWidgets('a network switch during resolution rejects the old result', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()..switchDuringProbe = true;
+    await openDiagnostics(tester, api);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.text('Mobile data · IPv6'), findsOneWidget);
+    expect(find.text('Not validated · Metered'), findsOneWidget);
+    expect(find.text('Network changed. Check again.'), findsOneWidget);
+    expect(find.textContaining('12345'), findsNothing);
+  });
+  testWidgets('a resumed screen reports notification stop without restarting', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()..ticks = 7;
+    await openDiagnostics(tester, api);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    api
+      ..ticks = -1
+      ..reason = TimerReason.notificationStop;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Stopped from notification'), findsOneWidget);
+    expect(api.ticks, -1);
+  });
+
+  testWidgets('polling observes the native timeout', (tester) async {
+    final api = FakeDiscovery()..ticks = 89;
+    await openDiagnostics(tester, api);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Running · 89 ticks'), findsOneWidget);
+    api
+      ..ticks = -1
+      ..reason = TimerReason.timeout;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text('Time limit reached'), findsOneWidget);
+  });
+  testWidgets('timer restores existing state and stops on request', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()..ticks = 11;
+    await openDiagnostics(tester, api);
+    await tester.pump();
+    expect(find.text('Running · 11 ticks'), findsOneWidget);
+    await tester.ensureVisible(find.text('Stop timer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Stop timer'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Stopped'), findsOneWidget);
+    expect(api.ticks, -1);
+    expect(find.text('Stopped in app'), findsOneWidget);
+  });
+  testWidgets('inconclusive reports never display a port', (tester) async {
+    final api = FakeDiscovery();
+    await openDiagnostics(tester, api);
+    final cases = {
+      DiscoveryReport(coreVersion: 'test-core', seen: 0, resolved: false):
+          'No service seen',
+      DiscoveryReport(coreVersion: 'test-core', seen: 1, resolved: false):
+          'Could not resolve',
+      DiscoveryReport(coreVersion: 'test-core', seen: 1, resolved: true):
+          'No local address match',
+      DiscoveryReport(
+        coreVersion: 'test-core',
+        seen: 2,
+        resolved: true,
+        localPort: 12345,
+      ): 'Multiple announcements',
+    };
+    for (final entry in cases.entries) {
+      api.report = entry.key;
+      await tester.tap(find.text('Check debugging discovery'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining(entry.value), findsOneWidget);
+      expect(find.textContaining('12345'), findsNothing);
+    }
+  });
+
+  testWidgets('discovery only runs after a tap and recovers from errors', (
+    tester,
+  ) async {
+    await openDiagnostics(tester, FakeDiscovery());
+    expect(find.text('Not tested'), findsOneWidget);
+    await tester.tap(find.byType(OutlinedButton));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Discovery failed'), findsOneWidget);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Rust core · test-core'), findsOneWidget);
+    expect(
+      find.textContaining('Local address match · port 12345'),
+      findsOneWidget,
+    );
+  });
+}

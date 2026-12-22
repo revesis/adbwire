@@ -1,0 +1,11 @@
+/target/
+/deploy/.build/
+.env
+*.key
+*.keystore
+*.jks
+**/local.properties
+/.tools/
+/data/
+.idea/
+*.apk

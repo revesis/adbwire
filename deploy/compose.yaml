@@ -1,0 +1,26 @@
+services:
+  adbwire:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/adbwire:dev
+    network_mode: none
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,mode=1777,size=4m
+    volumes:
+      - state:/state
+    healthcheck:
+      test: ["CMD", "/bin/adbwire", "admin", "status", "--json"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+    stop_grace_period: 10s
+
+volumes:
+  state:

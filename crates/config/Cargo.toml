@@ -1,0 +1,11 @@
+[package]
+name = "adbwire-config"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true

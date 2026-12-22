@@ -1,0 +1,464 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:material_ui/material_ui.dart';
+
+import 'discovery.g.dart';
+import 'runtime_card.dart';
+import 'shell.dart';
+
+void main() => runApp(ProbeApp(api: DiscoveryApi()));
+
+class ProbeApp extends StatefulWidget {
+  const ProbeApp({super.key, required this.api});
+  final DiscoveryApi api;
+
+  @override
+  State<ProbeApp> createState() => _ProbeAppState();
+}
+
+class _ProbeAppState extends State<ProbeApp> {
+  ThemeMode mode = ThemeMode.system;
+  bool changed = false;
+  final messenger = GlobalKey<ScaffoldMessengerState>();
+
+  @override
+  void initState() {
+    super.initState();
+    loadTheme();
+  }
+
+  Future<void> loadTheme() async {
+    try {
+      final stored = await widget.api.readTheme();
+      if (mounted && !changed) {
+        setState(
+          () => mode = ThemeMode.values.firstWhere(
+            (m) => m.name == stored,
+            orElse: () => ThemeMode.system,
+          ),
+        );
+      }
+    } catch (_) {
+      // Fall back to the platform theme if the preference store is unavailable.
+    }
+  }
+
+  Future<void> saveTheme(ThemeMode value) async {
+    changed = true;
+    setState(() => mode = value);
+    try {
+      await widget.api.saveTheme(value.name);
+    } catch (_) {
+      messenger.currentState?.showSnackBar(
+        const SnackBar(content: Text('Could not save appearance.')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'adbwire',
+    scaffoldMessengerKey: messenger,
+    debugShowCheckedModeBanner: false,
+    themeMode: mode,
+    theme: ThemeData(colorSchemeSeed: const Color(0xff00796b)),
+    darkTheme: ThemeData(
+      colorSchemeSeed: const Color(0xff43c9ab),
+      brightness: Brightness.dark,
+    ),
+    home: DiscoveryPage(api: widget.api, mode: mode, onMode: saveTheme),
+  );
+}
+
+class DiscoveryPage extends StatefulWidget {
+  const DiscoveryPage({
+    super.key,
+    required this.api,
+    required this.mode,
+    required this.onMode,
+  });
+  final DiscoveryApi api;
+  final ThemeMode mode;
+  final ValueChanged<ThemeMode> onMode;
+  @override
+  State<DiscoveryPage> createState() => _DiscoveryPageState();
+}
+
+class _DiscoveryPageState extends State<DiscoveryPage>
+    with WidgetsBindingObserver
+    implements NetworkEvents {
+  NetworkSnapshot? network;
+  bool unavailable = false;
+  int revision = 0;
+  int foreground = 0;
+  bool pausedSinceCheck = false;
+  int networkEpoch = 0;
+  static const networkBudget = Duration(seconds: 2);
+  static const discoveryBudget = Duration(seconds: 7);
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    NetworkEvents.setUp(this);
+    refreshNetwork();
+  }
+
+  @override
+  void dispose() {
+    NetworkEvents.setUp(null);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      refreshNetwork();
+    } else if (state == AppLifecycleState.paused) {
+      foreground++;
+      revision++;
+      setState(() {
+        busy = false;
+        lastDebug = null;
+        resetTcp();
+        pausedSinceCheck = true;
+        if (result != 'Not tested') result = 'App paused. Check again.';
+      });
+    }
+  }
+
+  Future<void> refreshNetwork() async {
+    final request = ++revision;
+    try {
+      final value = await widget.api.networkSnapshot().timeout(networkBudget);
+      if (mounted && request == revision) changed(value);
+    } catch (_) {
+      if (mounted && request == revision) changed(null);
+    }
+  }
+
+  @override
+  void changed(NetworkSnapshot? snapshot) {
+    if (!mounted) return;
+    if (snapshot != null && snapshot.generation < (network?.generation ?? -1)) {
+      return;
+    }
+    revision++;
+    setState(() {
+      if (snapshot == null || network?.generation != snapshot.generation) {
+        networkEpoch++;
+        resetTcp();
+        lastDebug = null;
+        if (result != 'Not tested') {
+          result = snapshot == null
+              ? 'Network unavailable. Check again.'
+              : pausedSinceCheck
+              ? 'App paused. Check again.'
+              : 'Network changed. Check again.';
+        }
+      }
+      network = snapshot;
+      unavailable = snapshot == null;
+    });
+  }
+
+  String get networkLabel {
+    final n = network;
+    if (n == null) {
+      return unavailable ? 'Network status unavailable' : 'Checking network…';
+    }
+    if (n.link == LinkType.offline) return 'No default network';
+    final link = switch (n.link) {
+      LinkType.wifi => 'Wi-Fi',
+      LinkType.cellular => 'Mobile data',
+      LinkType.vpn => 'VPN',
+      LinkType.ethernet => 'Ethernet',
+      _ => 'Other network',
+    };
+    final families = [if (n.ipv4) 'IPv4', if (n.ipv6) 'IPv6'];
+    final ip = families.isEmpty ? 'No usable address' : families.join(' + ');
+    return '$link · $ip';
+  }
+
+  int tab = 0;
+  bool diagnostics = false;
+  String? lastDebug;
+  int? debugPort;
+  String tcp = 'Not tested';
+
+  void resetTcp() {
+    debugPort = null;
+    tcp = 'Not tested';
+  }
+
+  Future<void> checkTcp() async {
+    final port = debugPort;
+    if (busy || port == null) return;
+    final epoch = foreground;
+    final generation = networkEpoch;
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Test local TCP once?'),
+        content: Text(
+          'Verify port $port in Wireless debugging first. Recheck discovery, then connect once to this phone and close immediately. No ADB commands or pairing.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Connect once'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        approved != true ||
+        busy ||
+        epoch != foreground ||
+        generation != networkEpoch ||
+        debugPort != port) {
+      return;
+    }
+    setState(() {
+      busy = true;
+      debugPort = null;
+      tcp = 'Rechecking local service…';
+    });
+    String status;
+    try {
+      final response = await widget.api.checkLocalDebugging().timeout(
+        const Duration(seconds: 10),
+      );
+      status = switch (response) {
+        TcpResult.connected => 'Connected and closed · port $port',
+        TcpResult.stale => 'Candidate expired or changed. Discover again.',
+        TcpResult.timeout => 'Connection timed out',
+        TcpResult.refused => 'Connection rejected',
+        TcpResult.denied => 'Access denied',
+        TcpResult.failed => 'Connection failed',
+      };
+    } catch (_) {
+      status = 'Result unavailable. Discover again.';
+    }
+    if (!mounted || epoch != foreground) return;
+    await refreshNetwork();
+    if (!mounted || epoch != foreground) return;
+    setState(() {
+      busy = false;
+      if (generation == networkEpoch) tcp = status;
+    });
+  }
+
+  void openDiagnostics() => setState(() => diagnostics = true);
+  bool busy = false;
+  String result = 'Not tested';
+
+  Future<void> run(bool pairing) async {
+    if (busy) return;
+    final epoch = foreground;
+    if (network == null) {
+      await refreshNetwork();
+      if (!mounted || epoch != foreground || busy || network == null) return;
+    }
+    final startingNetwork = networkEpoch;
+    final kind = pairing ? 'Pairing' : 'Debugging';
+    setState(() {
+      busy = true;
+      resetTcp();
+      pausedSinceCheck = false;
+      if (!pairing) lastDebug = null;
+      result = 'Checking service announcements…';
+    });
+    String message;
+    String summary = 'Check failed';
+    int? matched;
+    try {
+      final report = await widget.api
+          .discover(pairing)
+          .timeout(discoveryBudget);
+      final port = report.localPort;
+      if (!pairing &&
+          report.seen == 1 &&
+          report.resolved &&
+          port != null &&
+          port >= 1 &&
+          port <= 65535) {
+        matched = port;
+      }
+      final detail = switch (report.seen) {
+        0 => 'No service seen.',
+        1 when !report.resolved => 'Could not resolve the service.',
+        1 when port != null && port >= 1 && port <= 65535 =>
+          'Local address match · port $port',
+        1 => 'No local address match.',
+        _ => 'Multiple announcements. No service selected.',
+      };
+      summary = detail;
+      message =
+          '$kind advertisements seen: ${report.seen}\n$detail\nRust core · ${report.coreVersion}';
+    } on TimeoutException {
+      message = 'Discovery timed out. Try again.';
+    } on PlatformException catch (error) {
+      message = switch (error.code) {
+        'discovery-denied' => 'Android denied local discovery access.',
+        'discovery-timeout' => 'Discovery timed out. Try again.',
+        _ => 'Discovery failed. Check network access and try again.',
+      };
+    } catch (_) {
+      message = 'Discovery failed. Check network access and try again.';
+    }
+    if (!mounted || epoch != foreground) return;
+    await refreshNetwork();
+    if (!mounted || epoch != foreground) return;
+    setState(() {
+      busy = false;
+      if (networkEpoch == startingNetwork && network != null) {
+        debugPort = matched;
+        result = message;
+        if (!pairing) lastDebug = summary;
+      }
+    });
+  }
+
+  Widget networkTile() => Card(
+    margin: const EdgeInsets.only(bottom: 20),
+    child: ListTile(
+      title: Text(networkLabel),
+      subtitle: network == null || network!.link == LinkType.offline
+          ? null
+          : Text(
+              '${network!.validated ? "Android validated" : "Not validated"} · ${network!.metered ? "Metered" : "Unmetered"}',
+            ),
+      trailing: IconButton(
+        tooltip: 'Refresh network status',
+        icon: const Icon(Icons.refresh),
+        onPressed: busy ? null : refreshNetwork,
+      ),
+    ),
+  );
+
+  Widget details() => ListView(
+    key: const PageStorageKey('diagnostics'),
+    padding: const EdgeInsets.all(24),
+    children: [
+      networkTile(),
+      Text(
+        'Wireless debugging',
+        style: Theme.of(context).textTheme.headlineSmall,
+      ),
+      const SizedBox(height: 12),
+      const Text(
+        'Discovery checks announcements for 5 seconds. It does not connect or start pairing.',
+      ),
+      const SizedBox(height: 24),
+      Semantics(liveRegion: true, child: Text(result)),
+      const SizedBox(height: 16),
+      FilledButton(
+        onPressed: busy ? null : () => run(false),
+        child: const Text('Check debugging discovery'),
+      ),
+      OutlinedButton(
+        onPressed: busy ? null : () => run(true),
+        child: const Text('Check pairing discovery'),
+      ),
+      const SizedBox(height: 12),
+      Card(
+        child: Column(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.info_outline),
+              title: Semantics(
+                liveRegion: true,
+                child: Text('TCP reachability · $tcp'),
+              ),
+              subtitle: const Text(
+                'Neither discovery nor TCP verifies ADB identity or authorization.',
+              ),
+            ),
+            if (debugPort != null)
+              TextButton(
+                onPressed: busy ? null : checkTcp,
+                child: const Text('Test local TCP'),
+              ),
+          ],
+        ),
+      ),
+      const Divider(height: 40),
+      RuntimeCard(api: widget.api),
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final title = diagnostics
+        ? 'Diagnostics'
+        : ['adbwire', 'Devices', 'Settings'][tab];
+    void back() => setState(() {
+      if (diagnostics) {
+        diagnostics = false;
+      } else {
+        tab = 0;
+      }
+    });
+    return PopScope(
+      canPop: !diagnostics && tab == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) back();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: diagnostics ? BackButton(onPressed: back) : null,
+          title: !diagnostics && tab == 0
+              ? const Row(
+                  children: [WireMark(), SizedBox(width: 12), Text('adbwire')],
+                )
+              : Text(title),
+        ),
+        body: diagnostics
+            ? details()
+            : switch (tab) {
+                0 => HomePanel(
+                  network: networkTile(),
+                  summary: lastDebug ?? 'Not checked on this network',
+                  open: openDiagnostics,
+                ),
+                1 => DevicesPanel(api: widget.api),
+                _ => SettingsPanel(
+                  mode: widget.mode,
+                  onMode: widget.onMode,
+                  open: openDiagnostics,
+                  api: widget.api,
+                ),
+              },
+        bottomNavigationBar: diagnostics
+            ? null
+            : NavigationBar(
+                selectedIndex: tab,
+                onDestinationSelected: (value) => setState(() => tab = value),
+                destinations: const [
+                  NavigationDestination(
+                    icon: Icon(Icons.home_outlined),
+                    selectedIcon: Icon(Icons.home),
+                    label: 'Home',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.devices_outlined),
+                    label: 'Devices',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.settings_outlined),
+                    selectedIcon: Icon(Icons.settings),
+                    label: 'Settings',
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+}

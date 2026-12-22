@@ -1,0 +1,16 @@
+[package]
+name = "adbwire-android"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "adbwire"
+crate-type = ["cdylib"]
+
+[dependencies]
+adbwire-protocol = { path = "../protocol" }
+adbwire-core = { path = "../core" }
+jni = "0.21.1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

@@ -1,0 +1,10 @@
+version = 1
+
+[bridge]
+relay = "wire.example.com:443"
+# Only loopback addresses are permitted for local ADB clients.
+bind = "127.0.0.1"
+first_port = 15555
+
+[transport]
+mode = "auto"

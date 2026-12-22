@@ -1,0 +1,16 @@
+# Risk-driven milestones
+
+Rust candidate filtering and the Flutter diagnostic UI have host tests. An API 30 phone resolved a debugging advertisement twice, matching a local interface and the active ADB port. The short local timer survived activity recreation on API 30. One explicitly confirmed, connect-only TCP check from the ordinary app reached the local debugging port and closed. The offline approval rehearsal exercised Rust-backed decisions, expiry and lifecycle cancellation on API 30. Native pairing and authenticated ADB remain unverified.
+
+| Phase | Exit criterion |
+| --- | --- |
+| 0. Foundation | Workspace checks pass; Android SDK and Flutter build a debug shell. |
+| 1. Android feasibility | Record unprivileged discovery, local reachability and stock pairing results on API 30. Document fallbacks before committing to the relay design. |
+| 2. Vertical slice | One authorized phone and one bridge complete a stock ADB round trip over an encrypted relay. |
+| 3. Transport | Exercise dual stack, mixed TCP/QUIC legs, fault recovery and authentication failures. |
+| 4. Device management | Exercise enrollment, revocation, session expiry, takeover and port persistence. |
+| 5. Android UI | Verify visible sessions, stop controls and diagnostics across UI recreation. |
+| 6. Operations | Test CLI, local admin socket, Compose and persistent state. |
+| 7. Release | Publish reproducible test results and checksums for tested targets. |
+
+No release implies cross-device compatibility without test evidence.

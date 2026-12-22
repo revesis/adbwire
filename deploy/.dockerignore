@@ -1,0 +1,8 @@
+*
+!.build/
+.build/*
+!.build/adbwire
+!.build/server.toml
+!.build/LICENSE-*
+!.build/state/
+.build/state/**

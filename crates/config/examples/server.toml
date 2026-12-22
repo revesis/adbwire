@@ -1,0 +1,11 @@
+version = 1
+
+[server]
+# Advertised address; the container port may differ.
+public_endpoint = "wire.example.com:443"
+listen = ["0.0.0.0:7443", "[::]:7443"]
+max_devices = 100
+max_sessions = 50
+
+[transport]
+mode = "auto"

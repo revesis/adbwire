@@ -1,0 +1,18 @@
+[package]
+name = "adbwire-identity"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ring = "0.17"
+rustix = { version = "1", features = ["fs", "process"] }
+thiserror.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+# TLS 1.2 is compiled only to test an incompatible peer.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tempfile = "3"

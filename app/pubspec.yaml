@@ -1,0 +1,17 @@
+name: adbwire
+description: Local discovery diagnostics for adbwire.
+publish_to: none
+version: 0.0.1+1
+environment:
+  sdk: ^3.14.0
+dependencies:
+  material_ui: ^1.14.0
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  pigeon: ^31.1.0
+flutter:
+  uses-material-design: true

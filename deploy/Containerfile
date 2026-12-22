@@ -1,0 +1,9 @@
+FROM scratch
+COPY .build/adbwire /bin/adbwire
+COPY .build/LICENSE-* /licenses/
+COPY --chown=10001:10001 .build/state/ /state/
+COPY .build/server.toml /etc/adbwire/server.toml
+USER 10001:10001
+ENV XDG_RUNTIME_DIR=/run
+ENTRYPOINT ["/bin/adbwire"]
+CMD ["server", "--config", "/etc/adbwire/server.toml", "--data-dir", "/state/db"]

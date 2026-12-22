@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -eu
+# cc-rs can pass a Rust target triple that Zig does not understand.
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=*-unknown-linux-musl) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec zig cc -target "$(uname -m)-linux-musl" "${args[@]}"

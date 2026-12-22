@@ -1,0 +1,277 @@
+package dev.adbwire.adbwire
+
+import android.net.ConnectivityManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import android.os.SystemClock
+import java.net.Socket
+import java.net.Proxy
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+
+// Discovery remains passive. Only an explicit, separate action can test TCP.
+class MainActivity : FlutterActivity(), DiscoveryApi {
+    private val main = Handler(Looper.getMainLooper())
+    private var active: Probe? = null
+    private var candidate: DebugEndpoint? = null
+    private var socket: Socket? = null
+    private var socketGeneration: Long? = null
+
+    private fun invalidateEndpoint() {
+        candidate = null
+        socket?.let { runCatching { it.close() } }
+    }
+    private val eventsScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var monitor: NetworkMonitor
+
+    override fun onStart() {
+        super.onStart()
+        monitor.start()
+    }
+
+    override fun onPause() {
+        if (demoOpened) NativeCore.demo(DemoAction.LEAVE.raw, 0, SystemClock.elapsedRealtime())
+        invalidateEndpoint()
+        active?.finish(false)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        monitor.stop()
+        active?.finish(false)
+        super.onStop()
+    }
+
+    private val preferences by lazy { getSharedPreferences("appearance", MODE_PRIVATE) }
+
+    override fun readTheme(): String = preferences.getString("theme", null) ?: "system"
+
+    override fun saveTheme(mode: String) {
+        require(mode in setOf("system", "light", "dark"))
+        preferences.edit().putString("theme", mode).apply()
+    }
+
+    override fun buildInfo(): String {
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        return "Android $version · Rust ${NativeCore.version()}"
+    }
+
+    override fun networkSnapshot(): NetworkSnapshot = try {
+        monitor.snapshot()
+    } catch (_: SecurityException) {
+        throw FlutterError("network-denied")
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val events = NetworkEvents(flutterEngine.dartExecutor.binaryMessenger)
+        monitor = NetworkMonitor(getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager) { value ->
+            if (value == null || (candidate?.generation ?: socketGeneration)?.let { it != value.generation } == true) {
+                invalidateEndpoint()
+            }
+            eventsScope.launch {
+                // Dart can detach between scheduling a change and delivery.
+                runCatching { events.changed(value) }
+            }
+        }
+        DiscoveryApi.setUp(flutterEngine.dartExecutor.binaryMessenger, this)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        invalidateEndpoint()
+        active?.finish(false)
+        monitor.stop()
+        eventsScope.cancel()
+        DiscoveryApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private var demoOpened = false
+
+    override fun demo(action: DemoAction, revision: Long): DemoSnapshot {
+        if (action != DemoAction.LEAVE &&
+            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            throw FlutterError("demo-background")
+        }
+        demoOpened = action != DemoAction.LEAVE
+        val data = NativeCore.demo(action.raw, revision, SystemClock.elapsedRealtime())
+            ?: throw FlutterError("demo-unavailable")
+        val phase = DemoPhase.ofRaw(data[0].toInt()) ?: throw FlutterError("demo-phase")
+        return DemoSnapshot(phase, data[1], data[2])
+    }
+
+    override fun startTimer() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+            TimerService.permissionMissing()
+            return
+        }
+        TimerService.requestStart(this)
+    }
+
+    override fun stopTimer() = TimerService.requestStop(this)
+
+    override fun timerSnapshot(): TimerSnapshot = TimerService.snapshot()
+
+    override suspend fun discover(pairing: Boolean): DiscoveryReport = kotlin.coroutines.suspendCoroutine { continuation ->
+        check(active == null && socket == null) { "Discovery is busy" }
+        candidate = null
+        check(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            "Discovery requires a foreground activity"
+        }
+        val type = if (pairing) "_adb-tls-pairing._tcp." else "_adb-tls-connect._tcp."
+        val probe = Probe(pairing, networkSnapshot().generation) { continuation.resumeWith(it) }
+        active = probe
+        probe.start(type)
+    }
+
+    override suspend fun checkLocalDebugging(): TcpResult {
+        val expected = candidate ?: return TcpResult.STALE
+        candidate = null
+        val start = SystemClock.elapsedRealtime()
+        if (start - expected.seenAt !in 0L..60000L ||
+            networkSnapshot().generation != expected.generation) return TcpResult.STALE
+
+        // Repeat passive discovery after consent. Neither Dart nor the caller supplies a target.
+        discover(false)
+        val fresh = candidate ?: return TcpResult.STALE
+        candidate = null
+        if (!fresh.sameEndpoint(expected) || networkSnapshot().generation != fresh.generation ||
+            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            return TcpResult.STALE
+        }
+        val connection = Socket(Proxy.NO_PROXY)
+        socketGeneration = fresh.generation
+        socket = connection
+        try {
+            val result = withContext(Dispatchers.IO) {
+                fresh.connectOnce(connection, start)
+            }
+            return if (networkSnapshot().generation == fresh.generation) result else TcpResult.STALE
+        } finally {
+            socketGeneration = null
+            socket = null
+            runCatching { connection.close() }
+        }
+    }
+
+    private inner class Probe(
+        val pairing: Boolean,
+        val generation: Long,
+        val callback: (Result<DiscoveryReport>) -> Unit
+    ) :
+        NsdManager.DiscoveryListener {
+        private val nsd = getSystemService(NSD_SERVICE) as NsdManager
+        private val seen = mutableSetOf<String>()
+        private val timeout = Runnable {
+            if (started) finish(true) else finish(false, "discovery-timeout")
+        }
+        private var started = false
+        private var resolved: NsdServiceInfo? = null
+        private var invalidated = false
+
+        // API 30 uses the single-address NSD resolver. Resolution alone is passive.
+        @Suppress("DEPRECATION")
+        private fun report(): DiscoveryReport {
+            val count = seen.size.toLong()
+            val unresolved = DiscoveryReport(NativeCore.version(), count, false)
+            if (count != 1L || invalidated) return unresolved
+            val info = resolved ?: return unresolved
+            val address = info.host ?: return unresolved
+            if (info.port !in 1..65535) return unresolved
+
+            val endpoint = DebugEndpoint(address, info.port, info.serviceName, generation)
+            val matches = runCatching { endpoint.isLocal() }.getOrElse {
+                if (it is SecurityException) throw FlutterError("discovery-denied")
+                false
+            }
+            if (networkSnapshot().generation != generation) return unresolved
+            if (matches && !pairing) candidate = endpoint
+            return unresolved.copy(resolved = true, localPort = if (matches) info.port.toLong() else null)
+        }
+
+        fun start(type: String) {
+            main.postDelayed(timeout, 5000)
+            try {
+                nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, this)
+            } catch (_: SecurityException) {
+                finish(false, "discovery-denied")
+            } catch (_: RuntimeException) {
+                finish(false)
+            }
+        }
+
+        fun finish(success: Boolean, code: String = "discovery-unavailable") {
+            if (active !== this) return
+            active = null
+            main.removeCallbacks(timeout)
+            runCatching { nsd.stopServiceDiscovery(this) }
+            if (success) callback(runCatching { report() })
+            else callback(Result.failure(FlutterError(code)))
+        }
+
+        override fun onDiscoveryStarted(type: String) {
+            main.post { started = true }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onServiceFound(info: NsdServiceInfo) {
+            main.post {
+                if (active !== this || !seen.add(info.serviceName) || seen.size != 1) return@post
+                try {
+                    nsd.resolveService(info, resolver)
+                } catch (_: SecurityException) {
+                    finish(false, "discovery-denied")
+                } catch (_: RuntimeException) {
+                    invalidated = true
+                    android.util.Log.w("AdbwireNsd", "Resolution request rejected")
+                }
+            }
+        }
+
+        // NsdManager keys outstanding operations by listener identity. Discovery
+        // and resolution overlap, so they must not share a listener instance.
+        private val resolver = object : NsdManager.ResolveListener {
+            override fun onServiceResolved(info: NsdServiceInfo) {
+                main.post {
+                    if (active === this@Probe && info.serviceName in seen) resolved = info
+                }
+            }
+
+            override fun onResolveFailed(info: NsdServiceInfo, code: Int) {
+                main.post {
+                    if (active === this@Probe) {
+                        invalidated = true
+                        android.util.Log.w("AdbwireNsd", "Resolution failed: $code")
+                    }
+                }
+            }
+        }
+
+        override fun onStartDiscoveryFailed(type: String, code: Int) {
+            main.post { finish(false) }
+        }
+
+        override fun onDiscoveryStopped(type: String) {
+            main.post { finish(false) }
+        }
+
+        override fun onStopDiscoveryFailed(type: String, code: Int) {}
+        override fun onServiceLost(info: NsdServiceInfo) {
+            main.post {
+                if (active === this && info.serviceName in seen) invalidated = true
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "adbwire-server"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+adbwire-config = { path = "../config" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "signal", "net", "io-util", "macros"] }
+rustix = { version = "1", features = ["process"] }
+rusqlite = { version = "0.42", features = ["bundled"] }

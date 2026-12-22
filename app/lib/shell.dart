@@ -1,0 +1,221 @@
+import 'package:material_ui/material_ui.dart';
+
+import 'discovery.g.dart';
+import 'session_demo.dart';
+
+class WireMark extends StatelessWidget {
+  const WireMark({super.key});
+  @override
+  Widget build(BuildContext context) => Container(
+    width: 36,
+    height: 36,
+    decoration: BoxDecoration(
+      color: const Color(0xff075b56),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: CustomPaint(painter: _WirePainter()),
+  );
+}
+
+class _WirePainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final line = Paint()
+      ..color = Colors.white
+      ..strokeWidth = 2.6
+      ..strokeJoin = StrokeJoin.round
+      ..style = PaintingStyle.stroke;
+    canvas.drawPath(
+      Path()
+        ..moveTo(6, 12)
+        ..lineTo(12, 25)
+        ..lineTo(18, 14)
+        ..lineTo(24, 25)
+        ..lineTo(30, 12),
+      line,
+    );
+    final node = Paint()..color = const Color(0xff7ef5c9);
+    canvas.drawCircle(const Offset(6, 12), 3, node);
+    canvas.drawCircle(const Offset(30, 12), 3, node);
+  }
+
+  @override
+  bool shouldRepaint(_WirePainter oldDelegate) => false;
+}
+
+class HomePanel extends StatelessWidget {
+  const HomePanel({
+    super.key,
+    required this.network,
+    required this.summary,
+    required this.open,
+  });
+  final Widget network;
+  final String summary;
+  final VoidCallback open;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(28),
+            gradient: const LinearGradient(
+              colors: [Color(0xff064e4b), Color(0xff116a5f)],
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(
+                Icons.phone_android,
+                color: Color(0xff7ef5c9),
+                size: 36,
+              ),
+              const SizedBox(height: 22),
+              Text(
+                'Local diagnostics',
+                style: theme.textTheme.headlineSmall?.copyWith(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'This build runs on your phone only. No relay is connected.',
+                style: TextStyle(color: Color(0xffdbf6ed), height: 1.4),
+              ),
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xffa0f8d5),
+                  foregroundColor: const Color(0xff063c36),
+                ),
+                onPressed: open,
+                icon: const Icon(Icons.tune),
+                label: const Text('Open diagnostics'),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        Text('This phone', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 8),
+        network,
+        Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            title: const Text('Wireless debugging'),
+            subtitle: Text(summary),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: open,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class DevicesPanel extends StatelessWidget {
+  const DevicesPanel({super.key, required this.api});
+  final DiscoveryApi api;
+  @override
+  Widget build(BuildContext context) => Center(
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.devices_outlined,
+            size: 60,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+          const SizedBox(height: 20),
+          Text(
+            'No paired hosts',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            'Host pairing is not available in this build. Android’s own debugging authorizations are managed separately.',
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 24),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => SessionDemo(api: api)),
+            ),
+            icon: const Icon(Icons.shield_outlined),
+            label: const Text('Practice session approval'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class SettingsPanel extends StatelessWidget {
+  const SettingsPanel({
+    super.key,
+    required this.mode,
+    required this.onMode,
+    required this.open,
+    required this.api,
+  });
+  final ThemeMode mode;
+  final ValueChanged<ThemeMode> onMode;
+  final VoidCallback open;
+  final DiscoveryApi api;
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.all(20),
+    children: [
+      Text('Appearance', style: Theme.of(context).textTheme.titleMedium),
+      const SizedBox(height: 12),
+      SegmentedButton<ThemeMode>(
+        segments: const [
+          ButtonSegment(value: ThemeMode.system, label: Text('System')),
+          ButtonSegment(value: ThemeMode.light, label: Text('Light')),
+          ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
+        ],
+        showSelectedIcon: false,
+        selected: {mode},
+        onSelectionChanged: (values) => onMode(values.single),
+      ),
+      const SizedBox(height: 24),
+      ListTile(
+        leading: const Icon(Icons.tune),
+        title: const Text('Diagnostics'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: open,
+      ),
+      ListTile(
+        leading: const Icon(Icons.info_outline),
+        title: const Text('About adbwire'),
+        onTap: () async {
+          String version;
+          try {
+            version = await api.buildInfo();
+          } catch (_) {
+            version = 'Version unavailable';
+          }
+          if (context.mounted) {
+            showAboutDialog(
+              context: context,
+              applicationName: 'adbwire',
+              applicationVersion: version,
+              applicationIcon: const WireMark(),
+              applicationLegalese: 'MIT OR Apache-2.0',
+            );
+          }
+        },
+      ),
+    ],
+  );
+}

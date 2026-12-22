@@ -1,0 +1,31 @@
+# Architecture
+
+adbwire aims to connect stock ADB tools to an authorized Android device. It does not interpret ADB commands. The diagram is a target, **not a working tunnel**.
+
+~~~text
+Linux                                              Android
+stock adb -> loopback bridge                   phone agent -> local adbd
+                        \                       /
+                         outbound -> relay <- outbound
+                        |<-- independent mTLS -->|
+~~~
+
+## Authority by component
+
+- **Bridge:** map an approved device to a stable loopback port. Authenticate the phone independently of its relay registration. Never silently reassign a stale device port.
+- **Relay:** admit registered nodes and route encrypted streams. Bound resource use. Relay membership, server administration and transport connectivity convey no right to use a phone.
+- **Android:** own verified host trust, prompts, session deadlines and stop controls. Recheck that the selected endpoint is local and current. Never accept a remote host or port as a forwarding target.
+- **Stock ADB:** retain native pairing and authorization. Unavailable native authorization is not a reason to bypass it.
+
+## Implementation boundaries
+
+| Component | Evidence | Not established |
+| --- | --- | --- |
+| Linux CLI and server | [Configuration](configuration.md), [local management](server.md), SQLite and [Podman](../deploy/README.md) | Relay listener or bridge process |
+| Identity | [Linux provisioning and offline TLS tests](identity.md) | Distributed trust or production authentication |
+| Protocol | [Pure Rust control checks and exclusive gate](protocol.md), [on-device approval rehearsal](android.md#physical-rehearsal-regression-api-30-arm64) | Network codec, durable trust or live session enforcement |
+| Android | [Discovery and one local TCP connect on API 30](android.md) | Authenticated ADB session, pairing, long-lived forwarding or session enforcement |
+
+The Android target keeps UI in Flutter, platform lifecycle in Kotlin and authorization in Rust. Pigeon carries local commands and snapshots, not ADB bytes. Neither the existing diagnostic timer nor the local server health socket is a session controller.
+
+See [security boundaries](security.md), [decisions](decisions/README.md) and the [roadmap](roadmap.md).

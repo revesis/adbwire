@@ -1,0 +1,6 @@
+[package]
+name = "adbwire-core"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false

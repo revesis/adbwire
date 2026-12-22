@@ -1,0 +1,124 @@
+import 'package:pigeon/pigeon.dart';
+
+@ConfigurePigeon(
+  PigeonOptions(
+    dartOut: 'lib/discovery.g.dart',
+    kotlinOut: 'android/app/src/main/kotlin/dev/adbwire/adbwire/Discovery.g.kt',
+    kotlinOptions: KotlinOptions(package: 'dev.adbwire.adbwire'),
+  ),
+)
+class DiscoveryReport {
+  DiscoveryReport({
+    required this.seen,
+    required this.resolved,
+    this.localPort,
+    required this.coreVersion,
+  });
+  String coreVersion;
+  int seen;
+  bool resolved;
+  int? localPort;
+}
+
+enum TcpResult { connected, stale, refused, timeout, denied, failed }
+
+enum DemoAction {
+  read,
+  request,
+  approve,
+  deny,
+  disconnect,
+  revoke,
+  reset,
+  leave,
+}
+
+enum DemoPhase {
+  idle,
+  pending,
+  active,
+  denied,
+  disconnected,
+  revoked,
+  expired,
+  cancelled,
+}
+
+class DemoSnapshot {
+  DemoSnapshot({
+    required this.phase,
+    required this.revision,
+    required this.remaining,
+  });
+  DemoPhase phase;
+  int revision;
+  int remaining;
+}
+
+enum TimerPhase { stopped, starting, running, stopping, failed }
+
+enum TimerReason {
+  none,
+  appStop,
+  notificationStop,
+  timeout,
+  systemStop,
+  notificationsDisabled,
+  startRejected,
+  nativeFailure,
+}
+
+class TimerSnapshot {
+  TimerSnapshot({
+    required this.phase,
+    required this.reason,
+    required this.ticks,
+  });
+  TimerPhase phase;
+  TimerReason reason;
+  int ticks;
+}
+
+enum LinkType { offline, wifi, cellular, ethernet, vpn, other }
+
+class NetworkSnapshot {
+  NetworkSnapshot({
+    required this.link,
+    required this.ipv4,
+    required this.ipv6,
+    required this.validated,
+    required this.metered,
+    required this.generation,
+  });
+  LinkType link;
+  bool ipv4;
+  bool ipv6;
+  bool validated;
+  bool metered;
+  int generation;
+}
+
+@FlutterApi()
+abstract class NetworkEvents {
+  // Null means observation failed, not that Android reported an offline link.
+  void changed(NetworkSnapshot? snapshot);
+}
+
+@HostApi()
+abstract class DiscoveryApi {
+  @async
+  DiscoveryReport discover(bool pairing);
+
+  @async
+  TcpResult checkLocalDebugging();
+
+  DemoSnapshot demo(DemoAction action, int revision);
+
+  void startTimer();
+  void stopTimer();
+  TimerSnapshot timerSnapshot();
+  NetworkSnapshot networkSnapshot();
+  String readTheme();
+  void saveTheme(String mode);
+  String buildInfo();
+}

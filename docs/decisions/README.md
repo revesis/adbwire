@@ -1,0 +1,35 @@
+# Architecture decision record: initial scope
+
+Accepted decisions describe the target, not shipped features. D003 is superseded.
+
+| ID | Decision | Reason |
+| --- | --- | --- |
+| D001 | adbwire | Describe a transparent wire for stock ADB. |
+| D002 | English repository | Keep code, docs and UI consistent. |
+| D003 | Rust and Java UI (superseded by D024) | Original Android split. |
+| D004 | Prefer QUIC | Allow migration and independent streams. |
+| D005 | Outbound Android connections | Avoid inbound phone listeners for the relay. |
+| D006 | Wireless and USB-initialized TCP debugging | Separate Wi-Fi and conditional cellular use. |
+| D007 | Docker Compose | Self-host the relay. |
+| D008 | One Linux binary with server and bridge roles | Support separate and colocated deployments. |
+| D009 | IPv4 and IPv6 | Allow different address families on each leg. |
+| D010 | Transparent byte streams | Preserve stock ADB tools. |
+| D011 | Relay first | Defer direct paths until measured. |
+| D012 | Independent keys and one-time QR enrollment | Revoke one device at a time. |
+| D013 | On Demand and Always Online | Separate availability from access. |
+| D014 | Persistent ports, aliases, wrapper and JSON | Stable automation. |
+| D015 | Prefer temporary native pairing relay | Preserve Android authorization and local fallback. |
+| D016 | NSD, validated cache and manual local port | Handle changing ports and discovery failures. |
+| D017 | Mutual end-to-end TLS 1.3 | Keep payloads opaque to the relay. |
+| D018 | Authenticated TCP fallback | Support networks without UDP. |
+| D019 | Level 2 recovery | Restore ADB availability without command replay. |
+| D020 | Per-host authorization | Pairing is not ongoing consent. |
+| D021 | Exclusive by default | Reduce conflicting actions. |
+| D022 | CLI over local Unix socket | No public management listener. |
+| D023 | Minimal home and detailed diagnostics | Keep session controls visible. |
+| D024 | Flutter/Dart UI and Rust core | Separate presentation and transport. |
+| D025 | Kotlin service, JNI and Pigeon | Keep the runtime independent of UI lifetime. |
+| D026 | Android 11 minimum | Native wireless debugging baseline. |
+| D027 | MIT OR Apache-2.0 | Dual licensing. |
+| D028 | Risk-driven delivery | Validate phone constraints before relay investment. |
+| D029 | Linux node IDs use SHA-256 over raw Ed25519 public keys | Keep identity independent of certificate lifetimes. Provision each role explicitly; a node ID does not confer authority. |

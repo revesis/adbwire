@@ -1,0 +1,52 @@
+# Development
+
+Use stable Rust with edition 2024 support and the rustfmt and clippy components. From the repository root:
+
+~~~sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+rustup target add aarch64-linux-android
+cargo build --locked -p adbwire-core --target aarch64-linux-android
+~~~
+
+Run the full host-side check, including Rust formatting, linting, tests, Flutter analysis and widget tests, and the ARM64 JNI build:
+
+~~~sh
+scripts/check-all.sh
+~~~
+
+This script does not install an APK or touch a device. The last command in the first block builds a Rust library only. It does not produce a JNI shared library or an APK. The Android milestone also needs Flutter stable, JDK 17, Android SDK platform and build tools, and an NDK. Keep local tools and device credentials outside version control.
+
+## Local tools
+
+From the repository root, source `scripts/env.sh` in Bash, then run `scripts/check-env.sh`. Override JAVA_HOME, ANDROID_HOME, ANDROID_NDK_HOME or FLUTTER_ROOT before sourcing if needed. Flutter settings use the ignored .tools/config directory for this shell. Review and accept applicable SDK licenses yourself with sdkmanager before installing SDK packages.
+
+## Android debug build
+
+After reviewing the Android SDK licenses, install the SDK components, check the host toolchain and build from the repository root:
+
+~~~sh
+source scripts/env.sh
+sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358"
+scripts/check-env.sh
+scripts/check-app.sh
+scripts/build-debug.sh
+~~~
+
+The Android Gradle preBuild task calls `scripts/build-jni.sh` from the repository root. On a Linux x86_64 host it uses the NDK API 30 ARM64 linker and builds the locked Rust workspace's JNI crate. The generated library lives under `app/build/adbwire-jni/arm64-v8a/`, not in source control. Running this script separately checks the native build and 16 KiB ELF segment alignment without changing the device.
+
+The ARM64 debug output is `app/build/app/outputs/flutter-apk/app-debug.apk`. The build script verifies the signature, native library entry, package name and minimum SDK and prints the SHA-256 digest. It does not install the APK. This diagnostic is not a production release. Gradle uses the NDK version specified by Flutter (28.2.13676358 for Flutter 3.50.4). The first build may download that side-by-side NDK even with a separate NDK installed.
+
+## Containers
+
+Podman is supported as a Docker alternative. To install an isolated Compose provider without modifying system packages:
+
+~~~sh
+python3 -m venv .tools/compose
+.tools/compose/bin/pip install podman-compose==1.6.0
+source scripts/env.sh
+podman compose version
+~~~
+
+Follow the [container guide](../deploy/README.md) to build the local management image and run the Compose smoke test. The relay itself is not implemented.

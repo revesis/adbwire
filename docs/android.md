@@ -1,0 +1,105 @@
+# Android feasibility gate
+
+Use a debug build running as an ordinary app on an owned test phone. Keep existing wireless debugging and network settings intact. Do not treat shell access as app access.
+
+1. Run discovery for each native service type separately. Record discovery, resolution and local-address match independently. Reject other devices, ambiguous candidates and stale interfaces.
+2. Compare against the port visible in Android settings. A match is not authentication. If discovery fails, test the user-supplied local port separately.
+3. Verify local reachability without scanning. Distinguish a socket opening from a successful stock ADB session.
+4. With explicit user approval, open the native pairing screen and verify temporary local forwarding using a separate test host identity. Never record codes. Confirm that the route closes on cancellation.
+5. Verify that closing and reopening Flutter neither duplicates the service nor loses visible Stop controls.
+6. Defer network changes, reboots, cellular testing and legacy TCP exposure tests until separately approved.
+
+Record API level, ABI, service type, method, outcome and sanitized failure category only. Do not collect addresses, identifiers, payloads or pairing secrets.
+
+## App navigation (API 30)
+
+Verified Home, Devices, Settings and Diagnostics on a physical phone. Dark mode survived exiting and reopening the activity; System mode was restored after the check. A manual debugging check populated Home with a local match for the current ADB port. These observations do not establish device pairing or internet connectivity to a relay.
+
+## Offline approval rehearsal
+
+Open **Devices → Practice session approval**. This is a simulation with one synthetic host (32 bytes of 0xa5), not a fingerprint received from a peer. It cannot initiate discovery, a socket, a timer service, host pairing or ADB. No real trust records are loaded or changed.
+
+Flutter sends typed local actions and the last observed revision over Pigeon. Kotlin supplies Android elapsed realtime, including suspend. The Rust JNI adapter holds a separate process-local exclusive gate, not an application session. It retains pending handles internally and discards approved handles. The UI shows remaining seconds from native snapshots, not a locally decremented authorization clock.
+
+- Requests expire after 20 seconds. Approval starts a 60-second simulated debugging session. Expiry is evaluated on snapshot or action, including before a late decision.
+- Deny or disconnect ends the current exercise. Revoke removes the synthetic host until explicit demo reset or process death. Reset does not issue a new grant.
+- Navigation away or Activity pause cancels pending and active exercises. No grace or reconnection applies. Previous revisions cannot approve a replacement request.
+- Host Rust tests exercise state transitions. Flutter widget tests use fake platform responses. A Linux JVM check loaded the host JNI library; the ARM64 debug APK contains the native entry point. These checks are distinct from the physical regression below.
+
+### Physical rehearsal regression (API 30, ARM64)
+
+The installed debug build displayed the entire 64-character synthetic fingerprint on two lines. Denial returned to a requestable state. Approval displayed a simulated session; disconnect ended it. Revoking during a separate active session removed the request action until explicit reset.
+
+With no clock manipulation, the 20-second prompt expired and removed the decision buttons. A separate 60-second grant displayed 57 seconds, then 28 seconds, then "Time limit reached". These are sampled UI observations, not precision measurements of the expiry boundary. Sending an active demo to the background and hot-resuming showed "Practice session cancelled". Leaving a pending request with Back and reopening the rehearsal also showed cancellation.
+
+After the exercise, passive debugging discovery found one local match and Home reflected the port. TCP remained "Not tested" in this run. The existing wireless ADB transport stayed available. This verifies the Flutter/Pigeon/Kotlin/JNI/Rust demo on one device, not real peer trust, pairing, network authorization or stream termination.
+
+## Discovery safeguards (host-tested)
+
+The five-second native NSD window is independent of the seven-second Flutter response budget. Each network snapshot has a two-second UI budget. A Flutter timeout stops waiting; it does not cancel platform work. Native cleanup runs when the activity pauses or the NSD window closes. A retry never starts automatically. A denied discovery request is not a successful check with zero announcements.
+
+A null network event means observation is unavailable, not an offline link. Discard cached ports and in-flight results on a loss of observation even if the same generation returns. Recheck after discovery. Reject ports outside 1 through 65535, ambiguous reports and unresolved announcements. Widget tests simulate timing, lifecycle, permission and network failures. The physical regression below covers pause and resume, not permission denial, timeouts or a physical network switch.
+
+Neither discovery button opens a TCP connection. A displayed port is never an authorization token or a reusable connection target.
+
+## One-shot TCP diagnostic (API 30, ARM64)
+
+**Device evidence:** The ordinary debug app on one physical Android 11 device found one debugging advertisement. Its local port independently matched the active Linux wireless ADB transport. With an IPv4 VPN reported as the default network, the separately confirmed check displayed **Connected and closed** for that same port. The button disappeared after the attempt. The existing host transport remained online and responded to a shell command afterward. The host shell was used to observe the app and check the original transport; the app process performed the TCP connect.
+
+**Procedure and limits:** Check the current debugging port independently. Only a single local debugging match can offer the separate confirmation. The platform retains the candidate in memory for use within 60 seconds, not as an arbitrary host/port argument. After confirmation it repeats passive discovery and compares service name, address, IPv6 scope, port and network generation. It checks the local interface again and binds to that local address before connecting. Pause invalidates the candidate and closes an outstanding socket. The check uses no proxy, has a 1.5-second connect timeout and makes no automatic retries. It performs no application reads or writes, TLS negotiation, ADB commands or pairing. Discovery of the pairing service never enables this action.
+
+**Interpretation:** This demonstrates TCP reachability only, not the listener's authenticated identity or permission to use ADB. NSD is not trusted identity evidence. No network switch, native pairing, other Android version, cellular operation or cross-network forwarding was tested. Flutter timeout and cancellation cases are host simulations, not physical fault injection.
+
+## Passive discovery regression (API 30, ARM64)
+
+After an in-place debug update, two separate five-second checks in the ordinary app each found one debugging announcement. The matched port agreed with the working Linux ADB transport and differed from the previous test session. The app did not obtain the port from ADB. Home reflected the new match. TCP reachability remained explicitly untested.
+
+Sending the app to the background after a completed check invalidated the result. A separate check was interrupted by backgrounding before the discovery window elapsed. Returning after the window did not reveal a late port. A manual retry worked. These were hot resumes, not process recreation. No pairing flow, network switching or new app-initiated TCP connection was involved.
+
+The first run showed a misleading network-change message on resume: stopping observation advances the generation even without a physical switch. A widget regression covers retaining the pause explanation when observation restarts. After installing the fix, a fresh local match followed by a hot resume showed "App paused. Check again." without the stale port.
+
+## Default network diagnostics
+
+The activity registers an Android default-network callback only while visible. It sends Dart a link category, non-link-local IPv4/IPv6 presence, validation and metering flags, and a local generation number. No SSID, address, interface name, or Android network identifier crosses this interface. A VPN takes precedence over its underlying transport. Android validation is not a probe of relay availability.
+
+On network replacement, address changes, or an activity stop, invalidate the previous generation. Recheck the generation after NSD finishes. A stale discovery result must not restore an old port. Offline and Wi-Fi-to-cellular transitions are covered by simulated snapshots, not physical network switching.
+
+On API 30, the app reported a validated, unmetered VPN default network with IPv4 configured. NSD still resolved a local match for the existing ADB port. The default network is not necessarily the interface hosting wireless debugging. Changes to an underlying interface may not trigger a default-network callback; revalidate local endpoints before any future use.
+
+## Short foreground service test
+
+On a dedicated test device, tap Start timer test and note the Rust tick counter. Leave the activity, wait a few seconds and reopen it. Verify that the counter advanced without resetting. Stop the test and confirm that both the notification and service disappear. Repeat with notification Stop and the 90-second timeout. Denied notifications must prevent startup.
+
+This is a user-started local diagnostic using the shortService type. It does not validate long-running background operation, network continuity, device sleep or process restoration. No wake lock, boot receiver, automatic restart or network transport is involved.
+
+### Lifecycle reporting
+
+Android owns the process-local state transitions. All Pigeon commands and service callbacks update this state on the Android main thread. Rust owns the tick counter. Flutter reads a snapshot on resume, polls only during transitions and active tests, and ignores outdated replies. A bridge failure offers a status retry instead of repeating a service command.
+
+The normal sequence is stopped → starting → running → stopping → stopped. A rejected start, missing notification access or native startup failure has its own failure reason. A new start clears the old reason. Retained status is not proof of process survival after an OS kill.
+
+On API 30 the same service stayed active across activity recreation (3 to 14 ticks). Manual stop displayed "Stopped in app". In a separate run the activity exited before timeout. Android reported no active service after the deadline, and reopening the activity in the surviving process displayed "Time limit reached" without restarting the service. Notification-stop rendering was tested with a fake Pigeon API only.
+
+### Notification gate (API 30)
+
+With app-wide notifications disabled, tapping Start timer test displayed the notification access warning. Android reported no service for the app. After the owner enabled notifications, Android reported a foreground TimerService and an active notification. After exiting the Flutter screen, no MainActivity record remained, but the same service instance was still in the foreground. Reopening the app showed 25 Rust ticks versus 5 before exit. In-app Stop cleared the service and its notification. A fresh run started at a low tick count and stopped automatically after approximately 90 seconds with the phone awake.
+
+Android registered the notification Stop action. Its accessibility in the OEM Android build notification shade and end-to-end activation were not verified. A registered notification is not proof of a visible, usable stop control. Recheck before enabling longer sessions.
+
+## Baseline
+
+The connected API 30 phone reports arm64 support and wireless debugging enabled. Host-side ADB discovery returned no entries despite an active connection.
+
+## On-device diagnostic (0.0.1, API 30, ARM64)
+
+The ordinary debug app launched on a physical phone. In separate five-second NSD windows, the Flutter UI reported one distinct debugging advertisement and zero pairing advertisements. The native pairing screen was closed; this is a baseline, not a failed pairing test. Neither test opened an ADB socket.
+
+### Local address check
+
+Two attempts using a shared discovery and resolution listener failed to resolve. Use separate listener instances for overlapping NSD operations. After that change, two consecutive runs each saw one debugging announcement. The resolved address matched an active local interface, and the displayed port matched the existing host ADB connection both times.
+
+The app does not read the host's ADB state. The comparison was performed separately. This is evidence for local discovery on one device, not authentication or proof that an ordinary app can open a socket to adbd. See the separate one-shot TCP result above. Pairing, forwarding and cellular operation remain unverified.
+
+### JNI verification
+
+The ARM64 debug APK contained libadbwire.so and passed signature verification. On API 30, two consecutive diagnostic runs returned the Rust core version (0.0.1-dev) and the same local port as the active host ADB session. Kotlin supplies raw addresses and interface metadata, Rust validates the candidate, and Pigeon returns only the diagnostic report to Dart. No ADB socket was opened by the app.
