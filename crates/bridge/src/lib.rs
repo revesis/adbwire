@@ -1,6 +1,7 @@
 //! Persistent bridge device mappings and local loopback ADB endpoints.
 //! No relay connection, ADB protocol handling or Android integration.
-use adbwire_route::DeviceId;
+use adbwire_route::{DeviceId, RouteRequest, StreamId};
+use adbwire_transport::Endpoint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rustix::process::geteuid;
 use std::{
@@ -9,7 +10,13 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+use tokio::{net::TcpStream, time::timeout};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -33,6 +40,16 @@ pub enum Error {
     NoPort,
     #[error("device mapping was not found")]
     NotFound,
+    #[error("bridge I/O failed")]
+    Io(#[from] io::Error),
+    #[error("bridge relay transport failed")]
+    Transport(#[from] adbwire_transport::Error),
+    #[error("bridge route request failed")]
+    Route(#[from] adbwire_route::Error),
+    #[error("bridge handshake timed out")]
+    Timeout,
+    #[error("bridge stream identifier exhausted")]
+    Stream,
 }
 
 impl Error {
@@ -48,6 +65,9 @@ impl Error {
             Self::PortInUse => "bridge_port_in_use",
             Self::NoPort => "bridge_no_port",
             Self::NotFound => "bridge_not_found",
+            Self::Io(_) => "bridge_io",
+            Self::Transport(_) | Self::Timeout | Self::Stream => "bridge_relay",
+            Self::Route(_) => "bridge_route",
         }
     }
 }
@@ -336,4 +356,111 @@ impl BridgeEndpoint {
     pub fn into_listener(self) -> TcpListener {
         self.listener
     }
+}
+
+/// Local ADB loopback endpoint. Each accepted connection becomes one
+/// authenticated relay route and one end-to-end TLS byte stream.
+pub struct BridgeRuntime {
+    mapping: Mapping,
+    listener: TcpListener,
+    relay_addr: SocketAddr,
+    relay_endpoint: Arc<Endpoint>,
+    device_endpoint: Arc<Endpoint>,
+    next_stream: AtomicU64,
+    handshake_timeout: Duration,
+}
+
+impl BridgeRuntime {
+    pub fn from_endpoint(
+        endpoint: BridgeEndpoint,
+        relay_addr: SocketAddr,
+        relay_endpoint: Endpoint,
+        device_endpoint: Endpoint,
+    ) -> Self {
+        let mapping = endpoint.mapping.clone();
+        Self {
+            mapping,
+            listener: endpoint.listener,
+            relay_addr,
+            relay_endpoint: Arc::new(relay_endpoint),
+            device_endpoint: Arc::new(device_endpoint),
+            next_stream: AtomicU64::new(1),
+            handshake_timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    pub fn mapping(&self) -> &Mapping {
+        &self.mapping
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub async fn serve(self) -> io::Result<()> {
+        let Self {
+            mapping,
+            listener,
+            relay_addr,
+            relay_endpoint,
+            device_endpoint,
+            next_stream,
+            handshake_timeout,
+        } = self;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        loop {
+            let (local, _) = listener.accept().await?;
+            let stream = next_stream.fetch_add(1, Ordering::Relaxed);
+            let Ok(stream_id) = StreamId::new(stream) else {
+                continue;
+            };
+            let relay_endpoint = Arc::clone(&relay_endpoint);
+            let device_endpoint = Arc::clone(&device_endpoint);
+            let device_id = mapping.device_id;
+            tokio::spawn(async move {
+                let _ = forward(
+                    local,
+                    relay_addr,
+                    relay_endpoint,
+                    device_endpoint,
+                    device_id,
+                    stream_id,
+                    handshake_timeout,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+async fn forward(
+    mut local: TcpStream,
+    relay_addr: SocketAddr,
+    relay_endpoint: Arc<Endpoint>,
+    device_endpoint: Arc<Endpoint>,
+    device_id: DeviceId,
+    stream_id: StreamId,
+    handshake_timeout: Duration,
+) -> Result<(), Error> {
+    let mut inner = timeout(handshake_timeout, async {
+        let stream = TcpStream::connect(relay_addr).await?;
+        let mut outer = relay_endpoint.connect_async(stream).await?;
+        RouteRequest::bridge(device_id, stream_id)
+            .write_to_async(&mut outer)
+            .await?;
+        tokio::io::AsyncWriteExt::flush(&mut outer).await?;
+        let inner = device_endpoint.connect_async(outer).await?;
+        Ok::<_, Error>(inner)
+    })
+    .await
+    .map_err(|_| Error::Timeout)??;
+    let _ = tokio::io::copy_bidirectional(&mut local, &mut inner).await?;
+    let _ = inner.close().await;
+    Ok(())
 }

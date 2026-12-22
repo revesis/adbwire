@@ -7,9 +7,17 @@ publish = false
 
 [dependencies]
 adbwire-route = { path = "../route" }
+adbwire-transport = { path = "../transport" }
 rusqlite = { version = "0.42", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 thiserror.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+adbwire-identity = { path = "../identity" }
+adbwire-registry = { path = "../registry" }
+adbwire-relay = { path = "../relay" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls-pki-types = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -31,11 +31,18 @@ dependencies = [
 name = "adbwire-bridge"
 version = "0.0.1-dev"
 dependencies = [
+ "adbwire-identity",
+ "adbwire-registry",
+ "adbwire-relay",
  "adbwire-route",
+ "adbwire-transport",
+ "rcgen",
  "rusqlite",
  "rustix",
+ "rustls-pki-types",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
