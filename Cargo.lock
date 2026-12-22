@@ -58,6 +58,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "adbwire-route"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-identity",
+ "adbwire-transport",
+ "rcgen",
+ "rustls-pki-types",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "adbwire-server"
 version = "0.0.1-dev"
 dependencies = [

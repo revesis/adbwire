@@ -1,0 +1,33 @@
+# Local route skeleton
+
+`adbwire-route` matches a bridge stream request with a device stream request and forwards bytes opaquely between the two legs. It is a host-tested library primitive, not a relay process. It opens no sockets, has no CLI entry, does not read configuration, does not persist routes and does not interpret ADB.
+
+## Request header
+
+Each leg begins with a fixed 42-byte routing header:
+
+| Bytes | Field |
+| ---: | --- |
+| 1 | Protocol version, currently 1 |
+| 1 | Peer kind: 1 bridge or 2 device |
+| 32 | Nonzero device identifier |
+| 8 | Nonzero stream identifier, big-endian |
+
+Decoding rejects wrong versions, unknown peer kinds, zero device identifiers and zero stream identifiers. The router requires one bridge request and one device request with identical device and stream identifiers. Duplicate keys and requests beyond the configured route limit are rejected before any byte forwarding starts.
+
+The header is routing metadata, not authentication. **Relay membership authentication and encryption of the relay leg are not implemented.** A production ingress must authenticate and scope the relay membership connection before calling this router. The current tests intentionally model only a local host harness with Unix streams; they are not evidence that a deployed relay leg is protected.
+
+## Forwarding and lifecycle
+
+`Router::pair` splits both caller-supplied duplex streams, validates both headers, reserves the route key, and starts one copy task per direction. Bytes after the headers are never inspected or transformed. Closing one direction propagates a write shutdown to the opposite writer. Normal peer disconnect errors complete a route; an active key is always released when `pair` exits. Callers own I/O timeouts and transport connections.
+
+## Host test evidence
+
+Run `cargo test --locked -p adbwire-route`. Tests use paired local Unix streams and the [authenticated transport](transport.md) as the inner end-to-end TLS 1.3 channel.
+
+- Matching bridge and device requests carry a binary payload and reply in both directions through an inner mutual TLS channel. Relay-side capture contains the route header and TLS records, but not the application marker payload.
+- Invalid versions, peer kinds and identifiers are rejected, and both peer streams close without forwarding.
+- Swapped roles and mismatched device or stream identifiers are rejected.
+- A duplicate active key and a request over the route limit are rejected while the existing route continues.
+
+No listener, DNS lookup, external interface, stock ADB, Android device, enrollment or production certificate authority is involved.

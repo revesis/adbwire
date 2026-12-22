@@ -1,0 +1,16 @@
+[package]
+name = "adbwire-route"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+adbwire-identity = { path = "../identity" }
+adbwire-transport = { path = "../transport" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls-pki-types = "1"
+tempfile = "3"
