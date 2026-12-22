@@ -74,7 +74,11 @@ class DeviceAgentService : Service() {
             return START_NOT_STICKY
         }
         val config = File(filesDir, CONFIG)
-        if (!config.isFile || !DeviceAgent.start(config, LocalDebuggingConnector(this))) {
+        if (!config.isFile) {
+            android.util.Log.w("AdbwireAgent", "missing device-agent configuration")
+            stopSelf()
+        } else if (!DeviceAgent.start(config, LocalDebuggingConnector(this))) {
+            android.util.Log.w("AdbwireAgent", "start rejected: ${DeviceAgent.lastError()}")
             stopSelf()
         }
         return START_NOT_STICKY

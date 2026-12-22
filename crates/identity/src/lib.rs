@@ -9,6 +9,8 @@ use rustix::{
     io::Errno,
     process::geteuid,
 };
+#[cfg(target_os = "android")]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fmt::Write as _,
     fs::File,
@@ -105,6 +107,7 @@ fn public_identity(raw_ed25519: &[u8]) -> PublicIdentity {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn directory(path: &Path, create: bool) -> Result<File, Error> {
     let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     if path.as_os_str().is_empty() {
@@ -133,6 +136,32 @@ fn directory(path: &Path, create: bool) -> Result<File, Error> {
         };
         dir = File::from(fd);
     }
+    check_owner(&dir, 0o700)?;
+    Ok(dir)
+}
+
+// Android SELinux denies untrusted_app opening "/" and system paths such as
+// /data/user/0 contain platform symlinks. Resolve the final path and enforce
+// owner-only permissions on the opened directory; Linux keeps the openat walk.
+#[cfg(target_os = "android")]
+fn directory(path: &Path, create: bool) -> Result<File, Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Unsafe);
+    }
+    if create {
+        std::fs::create_dir_all(path).map_err(|_| Error::Storage)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::Storage)?;
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Error::Missing
+        } else {
+            Error::Unsafe
+        }
+    })?;
+    let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(fs::open(&canonical, flags, Mode::empty())?);
     check_owner(&dir, 0o700)?;
     Ok(dir)
 }

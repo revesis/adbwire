@@ -9,4 +9,6 @@ internal object DeviceAgent {
     fun stop(): Boolean = NativeCore.stopDeviceAgent()
 
     fun isRunning(): Boolean = NativeCore.deviceAgentRunning()
+
+    fun lastError(): String = NativeCore.deviceAgentLastError()
 }

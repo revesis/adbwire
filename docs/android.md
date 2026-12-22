@@ -15,6 +15,14 @@ Record API level, ABI, service type, method, outcome and sanitized failure categ
 
 Verified Home, Devices, Settings and Diagnostics on a physical phone. Dark mode survived exiting and reopening the activity; System mode was restored after the check. A manual debugging check populated Home with a local match for the current ADB port. These observations do not establish device pairing or internet connectivity to a relay.
 
+## Physical loopback stack test (API 30, ARM64, debug build)
+
+On the test phone Android 11 device, the debug APK was installed and development certificates/config were placed in app-private storage. The host ran the loopback relay and bridge CLI with explicit development certificates and used an existing authorized wireless-ADB connection plus `adb reverse` only as a local test transport underlay between phone loopback and host loopback. Wi-Fi/VPN/wireless-debugging settings were not changed.
+
+After tapping Settings → Device agent → Start, `DeviceAgentService` ran as a foreground service, the device control channel registered, and host stock `adb connect 127.0.0.1:15666` showed the device as `device`. Stock `adb -s 127.0.0.1:15666 shell` returned `transport-ok`, `test phone` and SDK `30`. Revoking the bridge member through the admin socket made that transport report `device offline`. The test config, reverse mapping, service and host daemons were then stopped/removed; the direct wireless-ADB transport remained connected.
+
+This proves the Android app/JNI/service, NSD local adbd connector, local development certificates, relay/bridge/device forwarding and stock ADB round trip on this one device with local test transport. It does not verify public-network VPS relay, cellular-only operation, other vendors/versions, production enrollment or long-duration service survival.
+
 ## Device agent service and UI entry
 
 `DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust.

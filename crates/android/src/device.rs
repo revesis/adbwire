@@ -8,7 +8,7 @@ use adbwire_transport::Endpoint;
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JObject, JString},
-    sys::jboolean,
+    sys::{jboolean, jstring},
 };
 use rustls_pki_types::CertificateDer;
 use serde::Deserialize;
@@ -32,6 +32,7 @@ const MAX_PIN_BYTES: usize = 4096;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STATE: LazyLock<Mutex<Option<Running>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_ERROR: LazyLock<Mutex<&'static str>> = LazyLock::new(|| Mutex::new(""));
 
 struct Running {
     shutdown: watch::Sender<bool>,
@@ -125,6 +126,23 @@ fn jni_provider(connector: GlobalRef, vm: JavaVM) -> Arc<LocalProvider> {
 }
 
 fn start_agent(config_path: &str, connector: GlobalRef, vm: JavaVM) -> Result<(), &'static str> {
+    if let Ok(mut error) = LAST_ERROR.lock() {
+        *error = "";
+    }
+    let result = start_agent_inner(config_path, connector, vm);
+    if let Err(code) = result
+        && let Ok(mut error) = LAST_ERROR.lock()
+    {
+        *error = code;
+    }
+    result
+}
+
+fn start_agent_inner(
+    config_path: &str,
+    connector: GlobalRef,
+    vm: JavaVM,
+) -> Result<(), &'static str> {
     {
         let mut state = STATE.lock().map_err(|_| "state")?;
         if RUNNING.load(Ordering::SeqCst) {
@@ -241,6 +259,17 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentRunning(
     _: JObject,
 ) -> jboolean {
     RUNNING.load(Ordering::SeqCst).into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentLastError(
+    env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    let code = LAST_ERROR.lock().map(|error| *error).unwrap_or("state");
+    env.new_string(code)
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
