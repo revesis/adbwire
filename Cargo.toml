@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/android", "crates/config", "crates/cli", "crates/server", "crates/identity", "crates/protocol", "crates/transport", "crates/route"]
+members = ["crates/core", "crates/android", "crates/config", "crates/cli", "crates/server", "crates/identity", "crates/protocol", "crates/transport", "crates/route", "crates/relay"]
 resolver = "3"
 
 [workspace.package]

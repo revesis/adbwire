@@ -358,6 +358,44 @@ fn client_requires_single_expected_server_pin() {
     assert!(matches!(result, Err(Error::Configuration)));
 }
 
+#[tokio::test]
+async fn async_channels_exchange_bytes_and_report_peer_identity() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ca = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let relay = Node::new(&ca, Role::Server);
+    let client = bridge.endpoint(vec![ca.der().clone()], &relay.spki());
+    let server = relay.endpoint(vec![ca.der().clone()], &bridge.spki());
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (client_result, server_result) = tokio::join!(
+        client.connect_async(client_stream),
+        server.accept_async(server_stream)
+    );
+    let (mut client_channel, mut server_channel) = (client_result.unwrap(), server_result.unwrap());
+    assert_eq!(client_channel.peer_spki(), relay.spki());
+    assert_eq!(server_channel.peer_spki(), bridge.spki());
+    let payload: Vec<u8> = (0..24_000).map(|index| (index * 13 % 251) as u8).collect();
+    let reply: Vec<u8> = (0..12_000).map(|index| (index * 7 % 253) as u8).collect();
+    let client_task = async {
+        client_channel.write_all(&payload).await.unwrap();
+        client_channel.flush().await.unwrap();
+        let mut received = vec![0u8; reply.len()];
+        client_channel.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, reply);
+        let _ = client_channel.close().await;
+    };
+    let server_task = async {
+        let mut received = vec![0u8; payload.len()];
+        server_channel.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        server_channel.write_all(&reply).await.unwrap();
+        server_channel.flush().await.unwrap();
+        let _ = server_channel.close().await;
+    };
+    tokio::join!(client_task, server_task);
+}
+
 #[test]
 fn role_methods_cannot_be_swapped() {
     let ca = authority();

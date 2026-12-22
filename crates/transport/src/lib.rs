@@ -11,8 +11,11 @@ use rustls::{
 use std::{
     io::{self, Read, Write},
     path::Path,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const READY: &[u8] = b"adbwire-ready/1\n";
 
@@ -150,6 +153,34 @@ impl Endpoint {
         let connection = ServerConnection::new(config.clone())?.into();
         finish(connection, stream, &self.expected_peer_spkis)
     }
+
+    /// Asynchronous client handshake over any Tokio byte stream.
+    pub async fn connect_async<T>(&self, stream: T) -> Result<AsyncChannel<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Mode::Client {
+            config,
+            server_name,
+        } = &self.mode
+        else {
+            return Err(Error::Configuration);
+        };
+        let connection = ClientConnection::new(config.clone(), server_name.clone())?.into();
+        finish_async(connection, stream, &self.expected_peer_spkis).await
+    }
+
+    /// Asynchronous server handshake over any Tokio byte stream.
+    pub async fn accept_async<T>(&self, stream: T) -> Result<AsyncChannel<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Mode::Server { config } = &self.mode else {
+            return Err(Error::Configuration);
+        };
+        let connection = ServerConnection::new(config.clone())?.into();
+        finish_async(connection, stream, &self.expected_peer_spkis).await
+    }
 }
 
 fn verify_peer(connection: &Connection, expected_spkis: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
@@ -280,5 +311,350 @@ impl<S: Read + Write> Channel<S> {
             }
         }
         Ok(())
+    }
+}
+
+async fn flush_tls_async<T: AsyncWrite + Unpin>(
+    connection: &mut Connection,
+    stream: &mut T,
+) -> Result<(), Error> {
+    let mut bytes = Vec::new();
+    while connection.wants_write() {
+        if connection.write_tls(&mut bytes)? == 0 {
+            break;
+        }
+    }
+    if !bytes.is_empty() {
+        stream.write_all(&bytes).await?;
+        stream.flush().await?;
+    }
+    Ok(())
+}
+
+async fn read_tls_async<T: AsyncRead + Unpin>(
+    connection: &mut Connection,
+    stream: &mut T,
+) -> Result<(), Error> {
+    let mut buffer = [0u8; 16 * 1024];
+    let read = stream.read(&mut buffer).await?;
+    if read == 0 {
+        return Err(Error::Ready);
+    }
+    let mut cursor = &buffer[..read];
+    while !cursor.is_empty() {
+        if connection.read_tls(&mut cursor)? == 0 {
+            break;
+        }
+        connection.process_new_packets()?;
+    }
+    connection.process_new_packets()?;
+    Ok(())
+}
+
+async fn finish_async<T>(
+    mut connection: Connection,
+    mut stream: T,
+    expected_spkis: &[Vec<u8>],
+) -> Result<AsyncChannel<T>, Error>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    while connection.is_handshaking() {
+        flush_tls_async(&mut connection, &mut stream).await?;
+        if connection.is_handshaking() {
+            read_tls_async(&mut connection, &mut stream).await?;
+        }
+    }
+    if connection.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+        return Err(Error::TlsVersion);
+    }
+    let peer_spki = verify_peer(&connection, expected_spkis)?;
+    connection.writer().write_all(READY)?;
+    flush_tls_async(&mut connection, &mut stream).await?;
+    let mut ready = [0u8; READY.len()];
+    let mut offset = 0;
+    while offset < ready.len() {
+        match connection.reader().read(&mut ready[offset..]) {
+            Ok(0) => return Err(Error::Ready),
+            Ok(read) => {
+                offset += read;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+            Err(error) => return Err(Error::Io(error)),
+        }
+        read_tls_async(&mut connection, &mut stream).await?;
+    }
+    if ready != READY {
+        return Err(Error::Ready);
+    }
+    Ok(AsyncChannel {
+        connection,
+        stream,
+        pending_tls: Vec::new(),
+        pending_offset: 0,
+        pending_error: None,
+        shutdown_sent: false,
+        incoming_tls: Vec::new(),
+        incoming_offset: 0,
+        peer_spki,
+    })
+}
+
+fn queue_tls_output(
+    connection: &mut Connection,
+    pending: &mut Vec<u8>,
+    offset: &mut usize,
+) -> Result<(), Error> {
+    pending.clear();
+    *offset = 0;
+    while connection.wants_write() {
+        if connection.write_tls(pending)? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn poll_flush_pending<T: AsyncWrite + Unpin>(
+    stream: &mut T,
+    pending: &mut Vec<u8>,
+    offset: &mut usize,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    while *offset < pending.len() {
+        match Pin::new(&mut *stream).poll_write(cx, &pending[*offset..]) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            Poll::Ready(Ok(written)) => *offset += written,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+        }
+    }
+    pending.clear();
+    *offset = 0;
+    Poll::Ready(Ok(()))
+}
+
+fn into_io_error(error: Error) -> io::Error {
+    match error {
+        Error::Io(error) => error,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// Asynchronous opaque TLS stream. The peer pin is available for membership
+/// admission and the underlying encrypted transport is not exposed.
+pub struct AsyncChannel<T> {
+    connection: Connection,
+    stream: T,
+    pending_tls: Vec<u8>,
+    pending_offset: usize,
+    pending_error: Option<io::Error>,
+    shutdown_sent: bool,
+    incoming_tls: Vec<u8>,
+    incoming_offset: usize,
+    peer_spki: Vec<u8>,
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncChannel<T> {
+    pub fn peer_spki(&self) -> &[u8] {
+        &self.peer_spki
+    }
+
+    pub async fn close(mut self) -> Result<(), Error> {
+        self.shutdown().await?;
+        Ok(())
+    }
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for AsyncChannel<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Err(error));
+        }
+        loop {
+            if this.pending_offset < this.pending_tls.len() {
+                match poll_flush_pending(
+                    &mut this.stream,
+                    &mut this.pending_tls,
+                    &mut this.pending_offset,
+                    cx,
+                ) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+            let unfilled = buffer.initialize_unfilled();
+            if unfilled.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            match this.connection.reader().read(unfilled) {
+                Ok(0) => return Poll::Ready(Ok(())),
+                Ok(read) => {
+                    buffer.advance(read);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+            if this.incoming_offset < this.incoming_tls.len() {
+                let before = this.incoming_tls.len() - this.incoming_offset;
+                let mut cursor = &this.incoming_tls[this.incoming_offset..];
+                if let Err(error) = this.connection.read_tls(&mut cursor) {
+                    return Poll::Ready(Err(error));
+                }
+                let consumed = before - cursor.len();
+                if consumed == 0 {
+                    return Poll::Ready(Err(io::Error::other("TLS buffer made no progress")));
+                }
+                this.incoming_offset += consumed;
+                if this.incoming_offset == this.incoming_tls.len() {
+                    this.incoming_tls.clear();
+                    this.incoming_offset = 0;
+                }
+                if let Err(error) = this.connection.process_new_packets() {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                }
+                if let Err(error) = queue_tls_output(
+                    &mut this.connection,
+                    &mut this.pending_tls,
+                    &mut this.pending_offset,
+                ) {
+                    return Poll::Ready(Err(into_io_error(error)));
+                }
+                continue;
+            }
+            let mut temporary = [0u8; 16 * 1024];
+            let mut read_buffer = ReadBuf::new(&mut temporary);
+            match Pin::new(&mut this.stream).poll_read(cx, &mut read_buffer) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {
+                    let filled = read_buffer.filled();
+                    if filled.is_empty() {
+                        let _ = this.connection.read_tls(&mut &[][..]);
+                        if let Err(error) = this.connection.process_new_packets() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                error,
+                            )));
+                        }
+                        continue;
+                    }
+                    this.incoming_tls = filled.to_vec();
+                    this.incoming_offset = 0;
+                }
+            }
+        }
+    }
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AsyncChannel<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Err(error));
+        }
+        if this.pending_offset < this.pending_tls.len() {
+            match poll_flush_pending(
+                &mut this.stream,
+                &mut this.pending_tls,
+                &mut this.pending_offset,
+                cx,
+            ) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let written = match this.connection.writer().write(buffer) {
+            Ok(written) => written,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if let Err(error) = queue_tls_output(
+            &mut this.connection,
+            &mut this.pending_tls,
+            &mut this.pending_offset,
+        ) {
+            return Poll::Ready(Err(into_io_error(error)));
+        }
+        if let Poll::Ready(Err(error)) = poll_flush_pending(
+            &mut this.stream,
+            &mut this.pending_tls,
+            &mut this.pending_offset,
+            cx,
+        ) {
+            this.pending_error = Some(error);
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Err(error));
+        }
+        poll_flush_pending(
+            &mut this.stream,
+            &mut this.pending_tls,
+            &mut this.pending_offset,
+            cx,
+        )
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Err(error));
+        }
+        if this.pending_offset < this.pending_tls.len() {
+            match poll_flush_pending(
+                &mut this.stream,
+                &mut this.pending_tls,
+                &mut this.pending_offset,
+                cx,
+            ) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if !this.shutdown_sent {
+            this.connection.send_close_notify();
+            if let Err(error) = queue_tls_output(
+                &mut this.connection,
+                &mut this.pending_tls,
+                &mut this.pending_offset,
+            ) {
+                return Poll::Ready(Err(into_io_error(error)));
+            }
+            this.shutdown_sent = true;
+        }
+        match poll_flush_pending(
+            &mut this.stream,
+            &mut this.pending_tls,
+            &mut this.pending_offset,
+            cx,
+        ) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }

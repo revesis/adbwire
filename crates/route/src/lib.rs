@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
     thread,
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 42;
@@ -120,6 +121,20 @@ impl RouteRequest {
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self, Error> {
         let mut bytes = [0u8; HEADER_LEN];
         reader.read_exact(&mut bytes)?;
+        Self::decode(bytes)
+    }
+
+    pub async fn write_to_async<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(&self.encode()).await
+    }
+
+    pub async fn read_from_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self, Error> {
+        let mut bytes = [0u8; HEADER_LEN];
+        reader.read_exact(&mut bytes).await?;
+        Self::decode(bytes)
+    }
+
+    fn decode(bytes: [u8; HEADER_LEN]) -> Result<Self, Error> {
         if bytes[0] != VERSION {
             return Err(Error::Version);
         }
@@ -177,7 +192,7 @@ pub enum MemberKind {
     Device(DeviceId),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Membership {
     entries: Vec<(Vec<u8>, MemberKind)>,
 }
@@ -252,6 +267,22 @@ impl Router {
         self.active.lock().map_or(0, |active| active.len())
     }
 
+    pub fn reserve(&self, device: DeviceId, stream: StreamId) -> Result<RouteLease, Error> {
+        let key = (device, stream);
+        let mut active = self.active.lock().map_err(|_| Error::State)?;
+        if active.contains(&key) {
+            return Err(Error::Duplicate);
+        }
+        if active.len() >= self.max_routes.get() {
+            return Err(Error::Limit);
+        }
+        active.insert(key);
+        Ok(RouteLease {
+            active: self.active.clone(),
+            key,
+        })
+    }
+
     /// Validate both route requests, reserve one bounded route and copy bytes
     /// opaquely until both directions close. The route key is released on exit.
     pub fn pair<B: Duplex, D: Duplex>(&self, bridge: B, device: D) -> Result<(), Error> {
@@ -267,21 +298,7 @@ impl Router {
         {
             return Err(Error::Mismatch);
         }
-        let key = (bridge_request.device, bridge_request.stream);
-        {
-            let mut active = self.active.lock().map_err(|_| Error::State)?;
-            if active.contains(&key) {
-                return Err(Error::Duplicate);
-            }
-            if active.len() >= self.max_routes.get() {
-                return Err(Error::Limit);
-            }
-            active.insert(key);
-        }
-        let _guard = ActiveGuard {
-            active: self.active.clone(),
-            key,
-        };
+        let _lease = self.reserve(bridge_request.device, bridge_request.stream)?;
         let bridge_to_device = thread::spawn(move || pump(&mut bridge_reader, &mut device_writer));
         let device_to_bridge = thread::spawn(move || pump(&mut device_reader, &mut bridge_writer));
         bridge_to_device.join().map_err(|_| Error::State)??;
@@ -290,12 +307,12 @@ impl Router {
     }
 }
 
-struct ActiveGuard {
+pub struct RouteLease {
     active: Arc<Mutex<HashSet<(DeviceId, StreamId)>>>,
     key: (DeviceId, StreamId),
 }
 
-impl Drop for ActiveGuard {
+impl Drop for RouteLease {
     fn drop(&mut self) {
         if let Ok(mut active) = self.active.lock() {
             active.remove(&self.key);

@@ -58,6 +58,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "adbwire-relay"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-identity",
+ "adbwire-route",
+ "adbwire-transport",
+ "rcgen",
+ "rustls-pki-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "adbwire-route"
 version = "0.0.1-dev"
 dependencies = [
@@ -67,6 +81,7 @@ dependencies = [
  "rustls-pki-types",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -91,6 +106,7 @@ dependencies = [
  "rustls-pki-types",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

@@ -9,8 +9,10 @@ publish = false
 adbwire-identity = { path = "../identity" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 thiserror.workspace = true
+tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
 rustls-pki-types = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }

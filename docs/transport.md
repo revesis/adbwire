@@ -15,7 +15,7 @@ The endpoint requires TLS 1.3 and mutual certificates. Both roles reject TLS 1.2
 
 `Endpoint::new` pins one peer. `Endpoint::new_with_peers` lets a server allowlist several pinned members while clients remain limited to one expected server pin. The accepted channel exposes the exact matched peer pin through `Channel::peer_spki`; callers must use that verified result rather than a claimed identifier.
 
-The client uses `Endpoint::connect` and the server uses `Endpoint::accept` over any caller-provided `Read + Write` byte stream. Both complete the TLS handshake, verify the local endpoint's expected peer pin, and exchange an internal readiness marker before returning a `Channel`. The readiness exchange prevents one endpoint from exposing a channel when its peer rejected the pin. A peer that fails authentication closes the transport without sending the marker. Callers own I/O timeouts and deadline scheduling; the library performs blocking I/O and has no retry or fallback.
+The client uses `Endpoint::connect` and the server uses `Endpoint::accept` over any caller-provided `Read + Write` byte stream. Tokio callers use `connect_async` and `accept_async` over any caller-provided `AsyncRead + AsyncWrite` stream; `AsyncChannel` implements the Tokio traits and exposes the same matched `peer_spki`. Both forms share the same TLS 1.3, certificate, pin and readiness rules. Both complete the TLS handshake, verify the local endpoint's expected peer pin, and exchange an internal readiness marker before returning a `Channel`. The readiness exchange prevents one endpoint from exposing a channel when its peer rejected the pin. A peer that fails authentication closes the transport without sending the marker. Callers own I/O timeouts and deadline scheduling; the library performs blocking I/O and has no retry or fallback.
 
 `Channel` implements `Read` and `Write` and deliberately does not expose the underlying encrypted stream. `Channel::close` sends TLS `close_notify` and flushes it. The caller still closes the underlying I/O. This type carries opaque bytes and does not interpret ADB, pairing, control or session messages.
 
@@ -29,5 +29,6 @@ Run `cargo test --locked -p adbwire-transport`. Tests use persisted identities, 
 - An unrelated CA fails in both directions.
 - Swapping client and server operations fails with `Configuration`.
 - A server allowlists two pinned peers and reports the matched identity for each; an unlisted peer is rejected. Clients reject multiple expected server pins.
+- An asynchronous channel exchanges binary data in both directions and reports the matched peer pins.
 
 The [offline TLS interoperability lab](identity.md#offline-tls-interoperability-tests) continues to cover additional negative certificate cases, including missing client certificates and TLS 1.2-only peers. These are host tests with test credentials, not production authentication, an enrollment protocol or evidence that a stock ADB connection works.
