@@ -33,7 +33,9 @@ Stock `adb connect 127.0.0.1:15666` then reported the phone as `device`, and `ad
 
 `DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust.
 
-`DeviceAgentService` polls for pending host approval and posts a high-importance notification showing the complete bridge SPKI hex with Approve and Deny actions. Pending requests time out after 30 seconds and fail closed. The approval notification path has not yet been exercised on physical hardware.
+`DeviceAgentService` polls for pending host approval and posts a high-importance notification showing the complete bridge SPKI hex with Approve and Deny actions. Pending requests time out after 30 seconds and fail closed.
+
+On the test phone API 30 device, a new adbwire connection produced the host-approval notification with the full 88-character bridge SPKI. Expanding the notification and tapping Approve allowed stock `adb` to complete the shell round trip (`approval-flow-ok`/`test phone`). The physical Deny button and 30-second timeout were not independently confirmed through notification automation; their decision paths are covered by the Rust authorizer/default-deny and broker design.
 
 The Settings screen also has an Enrollment file picker that copies a user-selected JSON file (up to 64 KiB) into app-private `device-enroll.json` mode 0600, plus a Device enrollment action that reads `device-enroll.json` from app storage, generates keys/CSRs in app storage, redeems the invite over the server-authenticated enrollment TLS listener and writes the final agent configuration. The bootstrap file must still be placed in app storage in this development build; QR scanning and host approval remain pending.
 
