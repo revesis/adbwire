@@ -11,6 +11,8 @@ dependencies = [
  "adbwire-registry",
  "adbwire-server",
  "clap",
+ "rcgen",
+ "rustls-pki-types",
  "serde_json",
  "tempfile",
 ]
@@ -104,9 +106,13 @@ name = "adbwire-server"
 version = "0.0.1-dev"
 dependencies = [
  "adbwire-config",
+ "adbwire-identity",
  "adbwire-registry",
+ "adbwire-relay",
+ "adbwire-transport",
  "rusqlite",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",

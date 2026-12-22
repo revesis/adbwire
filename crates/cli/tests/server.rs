@@ -1,3 +1,9 @@
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
+    IsCa, KeyPair, PKCS_ED25519,
+};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use std::path::PathBuf;
 use std::{
     fs,
     io::Write,
@@ -165,6 +171,94 @@ fn admin_socket_manages_registry_invitations_and_revocation() {
     assert_eq!(list["members"][0]["revoked"], true);
     assert_eq!(status(root)["status"]["relay_active"], false);
     drop(server);
+}
+
+fn relay_material(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let key_dir = root.join("identity");
+    adbwire_identity::init(&key_dir, adbwire_identity::Role::Server).unwrap();
+    let der = adbwire_identity::load_pkcs8(&key_dir, adbwire_identity::Role::Server).unwrap();
+    let key = KeyPair::from_pkcs8_der_and_sign_algo(
+        &PrivatePkcs8KeyDer::from(der.as_slice()),
+        &PKCS_ED25519,
+    )
+    .unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Ephemeral test root");
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate_for(&PKCS_ED25519).unwrap())
+        .unwrap();
+    let mut params = CertificateParams::new(vec!["relay.test".into()]).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "relay.test");
+    params.extended_key_usages = vec![Usage::ServerAuth];
+    let cert = params.signed_by(&key, &ca).unwrap().der().clone();
+    let cert_path = root.join("relay.der");
+    let ca_path = root.join("ca.der");
+    fs::write(&cert_path, cert.as_ref()).unwrap();
+    fs::write(&ca_path, ca.der().as_ref()).unwrap();
+    (key_dir, cert_path, ca_path)
+}
+
+#[test]
+fn server_starts_loopback_relay_and_reports_address() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let (identity_dir, certificate, root_ca) = relay_material(root);
+    let mut child = Server(
+        command(root, SERVER)
+            .args(["--relay-bind", "127.0.0.1:0", "--identity-dir"])
+            .arg(&identity_dir)
+            .arg("--relay-cert")
+            .arg(&certificate)
+            .arg("--relay-ca")
+            .arg(&root_ca)
+            .args(["--relay-server-name", "relay.test"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(child.0.try_wait().unwrap().is_none(), "early server exit");
+        if root.join("run/admin.sock").exists() {
+            let health = status(root);
+            if health["status"]["pid"] == child.0.id() {
+                assert_eq!(health["status"]["relay_active"], true);
+                let address = health["status"]["relay_address"].as_str().unwrap();
+                assert!(address.starts_with("127.0.0.1:"));
+                assert!(!address.ends_with(":0"));
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "startup timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (ok, list) = admin_json(root, &["list"]);
+    assert!(ok);
+    assert_eq!(list["members"].as_array().unwrap().len(), 0);
+    drop(child);
+}
+
+#[test]
+fn server_rejects_non_loopback_relay_bind() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let (identity_dir, certificate, root_ca) = relay_material(root);
+    let output = command(root, SERVER)
+        .args(["--relay-bind", "0.0.0.0:0", "--identity-dir"])
+        .arg(&identity_dir)
+        .arg("--relay-cert")
+        .arg(&certificate)
+        .arg("--relay-ca")
+        .arg(&root_ca)
+        .args(["--relay-server-name", "relay.test"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!root.join("run/admin.sock").exists());
 }
 
 #[test]

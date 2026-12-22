@@ -14,4 +14,6 @@ adbwire-registry = { path = "../registry" }
 adbwire-server = { path = "../server" }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls-pki-types = "1"
 tempfile = "3"

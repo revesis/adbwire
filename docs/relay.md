@@ -1,6 +1,6 @@
 # Loopback relay ingress
 
-`adbwire-relay` connects the authenticated transport, route admission and opaque forwarding into a host-testable relay skeleton. It binds a TCP listener only when the supplied address is loopback. It has no CLI command, configuration-file integration, public listener, enrollment transport, certificate issuance or Android integration.
+`adbwire-relay` connects the authenticated transport, route admission and opaque forwarding into a host-testable relay skeleton. It binds a TCP listener only when the supplied address is loopback. `adbwire server` can start it in-process with explicit loopback, identity, certificate, trust-root and server-name options; those certificate inputs are caller-supplied development material. It has no public listener, enrollment transport, certificate issuance or Android integration.
 
 ## Ingress flow
 
@@ -20,6 +20,6 @@ Run `cargo test --locked -p adbwire-relay`. The test binds `127.0.0.1:0` only. I
 
 The second test keeps an inner route open, revokes the device member, observes route closure through the inner TLS channel, revokes the bridge member and observes rejection of a new member handshake.
 
-The registry can be managed through the running `adbwire server` private Unix admin socket while the loopback relay library is driven in host tests. `adbwire server` does not start the relay listener yet.
+The registry can be managed through the running `adbwire server` private Unix admin socket, and `adbwire server --relay-bind 127.0.0.1:PORT` starts the loopback relay in the same process and reports its bound address through `admin status`.
 
 No public interface, external network, phone, ADB endpoint, production CA or enrollment credential is involved. Production readiness still requires certificate issuance and enrollment, durable trust and revocation, bounded connection and handshake timeouts, public transport selection (QUIC preferred with authenticated TCP fallback), runtime lifecycle integration and device tests.

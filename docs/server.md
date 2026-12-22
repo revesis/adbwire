@@ -1,6 +1,6 @@
 # Linux management service
 
-This development build exposes local process health only. It does not start a relay, resolve the configured endpoint, bind the configured transport sockets, connect to Android or authorize sessions.
+This development build exposes local process health and optional loopback relay ingress. It does not resolve the configured public endpoint, bind the configured public transport sockets, connect to Android or authorize sessions.
 
 ## Run from the repository root
 
@@ -22,9 +22,24 @@ target/debug/adbwire admin status --runtime-dir "$HOME/.local/run/adbwire" --jso
 
 Omit both runtime arguments to use `$XDG_RUNTIME_DIR/adbwire` when XDG_RUNTIME_DIR is set. Stop with Ctrl+C or SIGTERM. Service lifecycle events go to stderr as JSON. Configuration is validated once at startup. Restart to apply changes.
 
+## Optional loopback relay
+
+Pass all five relay options together to start the [loopback relay](relay.md) in the same process and Tokio runtime:
+
+~~~sh
+target/debug/adbwire server --config FILE \
+  --runtime-dir DIR --data-dir DIR \
+  --relay-bind 127.0.0.1:0 \
+  --identity-dir DIR \
+  --relay-cert relay.der --relay-ca ca.der \
+  --relay-server-name relay.test
+~~~
+
+The bind address must be loopback. The identity directory uses the checked `server.key` file; the certificate chain and trust root are caller-supplied DER files of at most 64 KiB. They are development inputs and not a production certificate-issuance or enrollment flow. The relay uses the same registry and `max_sessions` route limit as the service, and the admin socket exposes the bound relay address. Without the options the relay remains inactive.
+
 ## Health and storage
 
-A successful query exits 0 and returns `ok: true` plus a `status` object. The PID, uptime and startup counter describe the local service. The mode and limits come from the configuration. **relay_active is false**: this is not a test of transport or ADB connectivity. A failed query exits 1; with `--json`, read the error from stdout.
+A successful query exits 0 and returns `ok: true` plus a `status` object. The PID, uptime and startup counter describe the local service. The mode and limits come from the configuration. `relay_active` is true only when the optional loopback listener started; `relay_address` reports its bound address. Neither field proves ADB connectivity or authorization. A failed query exits 1; with `--json`, read the error from stdout.
 
 The process creates private directories (0700) and refuses leaf symlinks, foreign owners and group or other permissions. The socket and SQLite file are mode 0600. The runtime directory lock excludes a second instance using the same directory. A refused stale socket can be reclaimed on restart. The startup database stores only a startup counter. The service also opens the [membership registry](registry.md) under `data/registry` (directory 0700, database 0600) and serves local invite/list/revoke requests over the same private admin socket. Raw invitation tokens are returned to the CLI once and never stored.
 

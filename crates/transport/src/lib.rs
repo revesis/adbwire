@@ -88,7 +88,6 @@ impl Endpoint {
         expected_peer_spkis: Vec<Vec<u8>>,
     ) -> Result<Self, Error> {
         if certificate_chain.is_empty()
-            || expected_peer_spkis.is_empty()
             || expected_peer_spkis.iter().any(Vec::is_empty)
             || (matches!(role, Role::Bridge) && expected_peer_spkis.len() != 1)
         {

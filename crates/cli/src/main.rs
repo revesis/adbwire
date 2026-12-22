@@ -6,6 +6,7 @@ use serde_json::json;
 use std::{
     fs::File,
     io::{self, Read},
+    net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
@@ -34,7 +35,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Start the local management service (no relay listeners).
+    /// Start the local management service and optional loopback relay.
     Server {
         #[arg(long)]
         config: PathBuf,
@@ -44,6 +45,21 @@ enum Command {
         /// Private persistent directory for SQLite.
         #[arg(long)]
         data_dir: PathBuf,
+        /// Optional loopback address for the host relay listener.
+        #[arg(long)]
+        relay_bind: Option<SocketAddr>,
+        /// Private identity directory containing server.key (required with relay options).
+        #[arg(long)]
+        identity_dir: Option<PathBuf>,
+        /// DER certificate chain for the relay membership endpoint.
+        #[arg(long)]
+        relay_cert: Option<PathBuf>,
+        /// DER trust root for the relay membership endpoint.
+        #[arg(long)]
+        relay_ca: Option<PathBuf>,
+        /// Expected TLS server name for the relay membership endpoint.
+        #[arg(long)]
+        relay_server_name: Option<String>,
     },
     /// Query a local management service.
     #[command(subcommand)]
@@ -442,14 +458,53 @@ fn run(cmd: Command) -> Result<(), Failure> {
             config,
             runtime_dir,
             data_dir,
+            relay_bind,
+            identity_dir,
+            relay_cert,
+            relay_ca,
+            relay_server_name,
         } => {
             let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
             let cfg = validate(file, Some(Role::Server))?;
             let config::Role::Server(server) = cfg.role else {
                 unreachable!()
             };
-            adbwire_server::serve(server, cfg.mode, &runtime_path(runtime_dir)?, &data_dir)
-                .map_err(|e| Failure("server", e.to_string()))
+            let relay = match (
+                relay_bind,
+                identity_dir,
+                relay_cert,
+                relay_ca,
+                relay_server_name,
+            ) {
+                (None, None, None, None, None) => None,
+                (
+                    Some(bind),
+                    Some(identity_dir),
+                    Some(certificate),
+                    Some(root),
+                    Some(server_name),
+                ) => Some(adbwire_server::RelayOptions {
+                    bind,
+                    identity_dir,
+                    certificate,
+                    root,
+                    server_name,
+                }),
+                _ => {
+                    return Err(Failure(
+                        "relay_args",
+                        "provide --relay-bind, --identity-dir, --relay-cert, --relay-ca and --relay-server-name together".into(),
+                    ));
+                }
+            };
+            adbwire_server::serve(
+                server,
+                cfg.mode,
+                &runtime_path(runtime_dir)?,
+                &data_dir,
+                relay,
+            )
+            .map_err(|e| Failure("server", e.to_string()))
         }
         Command::Admin(command) => match command {
             AdminCommand::Status { runtime_dir, json } => {
@@ -459,8 +514,11 @@ fn run(cmd: Command) -> Result<(), Failure> {
                     println!("{}", json!({"ok":true, "status":status}));
                 } else {
                     println!(
-                        "Local management: ready\nRelay: inactive\nPID: {}\nUptime: {}s\nStarts: {}",
-                        status.pid, status.uptime_secs, status.starts
+                        "Local management: ready\nRelay: {}\nPID: {}\nUptime: {}s\nStarts: {}",
+                        status.relay_address.as_deref().unwrap_or("inactive"),
+                        status.pid,
+                        status.uptime_secs,
+                        status.starts
                     );
                 }
                 Ok(())

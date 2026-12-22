@@ -1,12 +1,18 @@
 //! Local control plane only. No relay transport is started here.
 use adbwire_config::{Mode, Server};
+use adbwire_identity::Role;
 use adbwire_registry::{DeviceId, Enrollment, MemberKind, Registry};
+use adbwire_relay::Relay;
+use adbwire_transport::Endpoint;
 use rusqlite::{Connection, OpenFlags};
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs::{self, DirBuilder, File, Permissions},
-    io,
+    io::{self, Read},
+    net::SocketAddr,
+    num::NonZeroUsize,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
@@ -83,6 +89,7 @@ pub struct Status {
     pub uptime_secs: u64,
     pub starts: i64,
     pub relay_active: bool,
+    pub relay_address: Option<String>,
     pub configured_mode: Mode,
     pub max_sessions: u16,
     pub max_devices: u16,
@@ -283,6 +290,27 @@ fn handle_registry_request(line: &[u8], registry: &StdMutex<Registry>) -> io::Re
     serde_json::to_vec(&response).map_err(io::Error::other)
 }
 
+pub struct RelayOptions {
+    pub bind: SocketAddr,
+    pub identity_dir: PathBuf,
+    pub certificate: PathBuf,
+    pub root: PathBuf,
+    pub server_name: String,
+}
+
+fn read_der(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(65 * 1024).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > 64 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "certificate file must be 1 through 65536 DER bytes",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn record_start(data: &Path) -> io::Result<i64> {
     private_dir(data, true)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -304,7 +332,13 @@ fn record_start(data: &Path) -> io::Result<i64> {
     .map_err(io::Error::other)
 }
 
-pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Result<()> {
+pub fn serve(
+    server: Server,
+    mode: Mode,
+    runtime: &Path,
+    data: &Path,
+    relay_options: Option<RelayOptions>,
+) -> io::Result<()> {
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
@@ -313,6 +347,32 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
         let registry = Arc::new(StdMutex::new(
             Registry::open(&data.join("registry")).map_err(io::Error::other)?,
         ));
+        let (relay_address, relay_task) = if let Some(options) = relay_options {
+            let certificate = CertificateDer::from(read_der(&options.certificate)?);
+            let root = CertificateDer::from(read_der(&options.root)?);
+            let endpoint = Endpoint::new_with_peers(
+                Role::Server,
+                &options.identity_dir,
+                vec![certificate],
+                vec![root],
+                &options.server_name,
+                Vec::new(),
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            let relay = Relay::bind(
+                options.bind,
+                endpoint,
+                Arc::clone(&registry),
+                NonZeroUsize::new(usize::from(server.max_sessions.get())).unwrap(),
+            )
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            let address = relay.local_addr()?.to_string();
+            let task = tokio::spawn(relay.serve());
+            (Some(address), Some(task))
+        } else {
+            (None, None)
+        };
         let started = Instant::now();
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
         eprintln!("{}", json!({"event":"ready","relay_active":false,"starts":starts}));
@@ -324,6 +384,7 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
                     let (mut peer, _) = incoming?;
                     let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                     let registry = Arc::clone(&registry);
+                    let relay_address = relay_address.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let _ = timeout(DEADLINE, async {
@@ -340,7 +401,10 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
                                 let status = Status {
                                     api_version: 1, version: env!("CARGO_PKG_VERSION").into(),
                                     pid: std::process::id(), uptime_secs: started.elapsed().as_secs(),
-                                    starts, relay_active: false, configured_mode: mode,
+                                    starts,
+                                    relay_active: relay_address.is_some(),
+                                    relay_address: relay_address.clone(),
+                                    configured_mode: mode,
                                     max_sessions: server.max_sessions.get(), max_devices: server.max_devices.get(),
                                 };
                                 return peer.write_all(&serde_json::to_vec(&status)?).await;
@@ -355,6 +419,10 @@ pub fn serve(server: Server, mode: Mode, runtime: &Path, data: &Path) -> io::Res
                     });
                 }
             }
+        }
+        if let Some(task) = relay_task {
+            task.abort();
+            let _ = task.await;
         }
         drop(socket);
         eprintln!("{}", json!({"event":"stopped"}));
