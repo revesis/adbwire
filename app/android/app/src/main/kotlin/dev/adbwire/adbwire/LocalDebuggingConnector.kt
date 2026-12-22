@@ -20,14 +20,12 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val main = Handler(Looper.getMainLooper())
 
-    private fun loopbackPort(): Int {
+    private fun loopbackPort(): Int? {
         val file = File(context.filesDir, "local-adbd-port")
-        if (file.isFile) {
-            val text = runCatching { file.readText().trim() }.getOrNull()
-            val port = text?.toIntOrNull()
-            if (port != null && port in 1..65535) return port
-        }
-        return 5555
+        if (!file.isFile) return null
+        val text = runCatching { file.readText().trim() }.getOrNull()
+        val port = text?.toIntOrNull()
+        return port?.takeIf { it in 1..65535 }
     }
 
     private fun connectLoopback(port: Int): Int {
@@ -47,8 +45,11 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
     }
 
     override fun openLocalAdb(): Int {
-        val local = connectLoopback(loopbackPort())
-        if (local >= 0) return local
+        val port = loopbackPort()
+        if (port != null) {
+            val local = connectLoopback(port)
+            if (local >= 0) return local
+        }
         val probe = Probe()
         probe.start()
         val endpoint = try {
