@@ -18,6 +18,7 @@ use tokio::{
 
 pub type LocalProvider = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
 pub type HostAuthorizer = dyn Fn(&[u8]) -> bool + Send + Sync;
+pub type StreamErrorHandler = dyn Fn(&Error) + Send + Sync;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -46,6 +47,7 @@ pub struct DeviceRuntime {
     inner_endpoint: Arc<Endpoint>,
     local_provider: Arc<LocalProvider>,
     authorizer: Arc<HostAuthorizer>,
+    stream_error: Option<Arc<StreamErrorHandler>>,
     handshake_timeout: Duration,
 }
 
@@ -84,12 +86,18 @@ impl DeviceRuntime {
             inner_endpoint: Arc::new(inner_endpoint),
             local_provider,
             authorizer: Arc::new(|_| false),
+            stream_error: None,
             handshake_timeout: Duration::from_secs(5),
         }
     }
 
     pub fn with_authorizer(mut self, authorizer: Arc<HostAuthorizer>) -> Self {
         self.authorizer = authorizer;
+        self
+    }
+
+    pub fn with_stream_error(mut self, handler: Arc<StreamErrorHandler>) -> Self {
+        self.stream_error = Some(handler);
         self
     }
 
@@ -119,6 +127,7 @@ impl DeviceRuntime {
             inner_endpoint,
             local_provider,
             authorizer,
+            stream_error,
             handshake_timeout,
         } = self;
         let stream = TcpStream::connect(relay_addr).await?;
@@ -167,8 +176,9 @@ impl DeviceRuntime {
             let inner_endpoint = Arc::clone(&inner_endpoint);
             let local_provider = Arc::clone(&local_provider);
             let authorizer = Arc::clone(&authorizer);
+            let stream_error = stream_error.clone();
             tokio::spawn(async move {
-                let _ = forward_stream(
+                if let Err(error) = forward_stream(
                     relay_addr,
                     device_id,
                     membership_endpoint,
@@ -179,7 +189,11 @@ impl DeviceRuntime {
                     bridge_pin,
                     handshake_timeout,
                 )
-                .await;
+                .await
+                    && let Some(handler) = stream_error
+                {
+                    handler(&error);
+                }
             });
         }
     }

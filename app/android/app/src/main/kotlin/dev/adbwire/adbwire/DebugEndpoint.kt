@@ -25,9 +25,13 @@ internal class DebugEndpoint(
             service == other.service && generation == other.generation
 
     fun isLocal(): Boolean {
-        val iface = NetworkInterface.getByInetAddress(address) ?: return false
-        return iface.isUp && iface.inetAddresses.asSequence().any { local ->
-            NativeCore.matchesLocal(address.address, scope, port, local.address, iface.index)
+        return try {
+            val iface = NetworkInterface.getByInetAddress(address) ?: return false
+            iface.isUp && iface.inetAddresses.asSequence().any { local ->
+                NativeCore.matchesLocal(address.address, scope, port, local.address, iface.index)
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 

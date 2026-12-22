@@ -37,6 +37,22 @@ target/debug/adbwire server --config FILE \
 
 The bind address must be loopback unless `--relay-allow-public` is supplied explicitly. Without that opt-in a non-loopback address is rejected at startup. The identity directory uses the checked `server.key` file; the certificate chain and trust root are caller-supplied DER files of at most 64 KiB. They are development inputs and not a production certificate-issuance or enrollment flow. The relay uses the same registry and `max_sessions` route limit as the service, and the admin socket exposes the bound relay address. Without the options the relay remains inactive.
 
+## TLS passthrough behind a reverse proxy
+
+A public relay can sit behind a TCP/SNI passthrough proxy such as nginx stream with `ssl_preread`. Forward the chosen SNI to the loopback relay listener without terminating TLS; the relay must see the original mTLS connection and client certificate. Do not route other HTTP server blocks to the relay, and do not expose the admin socket. Keep the proxy configuration allowlisted by exact SNI so unrelated TLS traffic reaches its intended HTTPS backend.
+
+```nginx
+stream {
+    map $ssl_preread_server_name $adbwire_upstream {
+        relay.example.org 127.0.0.1:17443;
+        default 127.0.0.1:8443;
+    }
+    server { listen 443; ssl_preread on; proxy_pass $adbwire_upstream; }
+}
+```
+
+Use a real hostname covered by the relay certificate; clients verify both the chain/name and the pinned SPKI. This keeps the relay loopback-only while presenting standard TCP 443 on the public interface.
+
 ## Health and storage
 
 A successful query exits 0 and returns `ok: true` plus a `status` object. The PID, uptime and startup counter describe the local service. The mode and limits come from the configuration. `relay_active` is true only when the optional loopback listener started; `relay_address` reports its bound address. Neither field proves ADB connectivity or authorization. A failed query exits 1; with `--json`, read the error from stdout.

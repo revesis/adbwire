@@ -663,7 +663,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for AsyncChannel<T> {
                                 error,
                             )));
                         }
-                        continue;
+                        return Poll::Ready(Ok(()));
                     }
                     this.incoming_tls = filled.to_vec();
                     this.incoming_offset = 0;

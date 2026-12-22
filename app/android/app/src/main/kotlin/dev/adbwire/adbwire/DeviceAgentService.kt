@@ -46,9 +46,15 @@ class DeviceAgentService : Service() {
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var polling = false
     private var lastApproval: String? = null
+    private var lastAgentError: String? = null
     private val approvalPoller = object : Runnable {
         override fun run() {
             if (!polling) return
+            val error = DeviceAgent.lastError()
+            if (error.isNotEmpty() && error != lastAgentError) {
+                lastAgentError = error
+                android.util.Log.w("AdbwireAgent", "runtime: $error")
+            }
             val pending = DeviceAgent.pendingApproval().orEmpty()
             if (pending.isNotEmpty()) {
                 if (pending != lastApproval) {

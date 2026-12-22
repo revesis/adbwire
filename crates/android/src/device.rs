@@ -37,7 +37,7 @@ const MAX_PIN_BYTES: usize = 4096;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STATE: LazyLock<Mutex<Option<Running>>> = LazyLock::new(|| Mutex::new(None));
-static LAST_ERROR: LazyLock<Mutex<&'static str>> = LazyLock::new(|| Mutex::new(""));
+static LAST_ERROR: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 
 struct PendingApproval {
     id: u64,
@@ -178,7 +178,14 @@ struct Bootstrap {
 
 fn set_last_error(code: &'static str) {
     if let Ok(mut error) = LAST_ERROR.lock() {
-        *error = code;
+        error.clear();
+        error.push_str(code);
+    }
+}
+
+fn set_runtime_error(message: String) {
+    if let Ok(mut error) = LAST_ERROR.lock() {
+        *error = message;
     }
 }
 
@@ -340,13 +347,11 @@ fn jni_provider(connector: GlobalRef, vm: JavaVM) -> Arc<LocalProvider> {
 
 fn start_agent(config_path: &str, connector: GlobalRef, vm: JavaVM) -> Result<(), &'static str> {
     if let Ok(mut error) = LAST_ERROR.lock() {
-        *error = "";
+        error.clear();
     }
     let result = start_agent_inner(config_path, connector, vm);
-    if let Err(code) = result
-        && let Ok(mut error) = LAST_ERROR.lock()
-    {
-        *error = code;
+    if let Err(code) = result {
+        set_last_error(code);
     }
     result
 }
@@ -408,7 +413,10 @@ fn start_agent_inner(
         inner,
         jni_provider(connector, vm),
     )
-    .with_authorizer(android_authorizer());
+    .with_authorizer(android_authorizer())
+    .with_stream_error(Arc::new(|error| {
+        set_runtime_error(format!("forward:{error:?}"));
+    }));
     let (shutdown, shutdown_rx) = watch::channel(false);
     RUNNING.store(true, Ordering::SeqCst);
     let thread = std::thread::Builder::new()
@@ -418,7 +426,9 @@ fn start_agent_inner(
                 .enable_all()
                 .build()
                 .map(|runtime| runtime.block_on(agent.run_cancellable(None, shutdown_rx)));
-            drop(result);
+            if let Err(error) = result {
+                set_runtime_error(format!("control:{error:?}"));
+            }
             RUNNING.store(false, Ordering::SeqCst);
         })
         .map_err(|_| {
@@ -538,7 +548,10 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentLastError(
     env: JNIEnv,
     _: JObject,
 ) -> jstring {
-    let code = LAST_ERROR.lock().map(|error| *error).unwrap_or("state");
+    let code = LAST_ERROR
+        .lock()
+        .map(|error| error.clone())
+        .unwrap_or_else(|_| "state".into());
     env.new_string(code)
         .map(|value| value.into_raw())
         .unwrap_or(std::ptr::null_mut())

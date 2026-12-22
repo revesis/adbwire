@@ -6,6 +6,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -52,11 +53,12 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
         }
         val probe = Probe()
         probe.start()
-        val endpoint = try {
+        val result = try {
             probe.queue.poll(4500, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             null
         }
+        val endpoint = result?.endpoint
         if (endpoint == null) {
             probe.finish(null)
             return -1
@@ -74,25 +76,35 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
         }
     }
 
+    private data class EndpointResult(val endpoint: DebugEndpoint?)
+
     private inner class Probe {
-        val queue = LinkedBlockingQueue<DebugEndpoint?>()
+        val queue = LinkedBlockingQueue<EndpointResult>()
         private val finished = AtomicBoolean(false)
         private val timeout = Runnable { finish(null) }
 
         private val listener = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(info: NsdServiceInfo) {
-                val resolver = object : NsdManager.ResolveListener {
-                    override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        val address = resolved.host ?: return
-                        val endpoint = DebugEndpoint(
-                            address, resolved.port, resolved.serviceName, 0
-                        )
-                        if (endpoint.isLocal()) finish(endpoint)
-                    }
+                try {
+                    val resolver = object : NsdManager.ResolveListener {
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            try {
+                                val address = resolved.host ?: return
+                                val endpoint = DebugEndpoint(
+                                    address, resolved.port, resolved.serviceName, 0
+                                )
+                                if (endpoint.isLocal()) finish(endpoint)
+                            } catch (error: Exception) {
+                                Log.w("AdbwireAgent", "nsd resolve callback: " + error.javaClass.simpleName)
+                            }
+                        }
 
-                    override fun onResolveFailed(info: NsdServiceInfo, code: Int) = Unit
+                        override fun onResolveFailed(info: NsdServiceInfo, code: Int) = Unit
+                    }
+                    nsd.resolveService(info, resolver)
+                } catch (error: Exception) {
+                    Log.w("AdbwireAgent", "nsd resolve: " + error.javaClass.simpleName)
                 }
-                runCatching { nsd.resolveService(info, resolver) }
             }
 
             override fun onStartDiscoveryFailed(type: String, code: Int) = finish(null)
@@ -106,7 +118,8 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
             main.post {
                 try {
                     nsd.discoverServices("_adb-tls-connect._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
-                } catch (_: RuntimeException) {
+                } catch (error: RuntimeException) {
+                    Log.w("AdbwireAgent", "nsd discovery: " + error.javaClass.simpleName)
                     finish(null)
                 }
             }
@@ -115,7 +128,7 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
 
         fun finish(endpoint: DebugEndpoint?) {
             if (!finished.compareAndSet(false, true)) return
-            queue.offer(endpoint)
+            queue.offer(EndpointResult(endpoint))
             main.post {
                 main.removeCallbacks(timeout)
                 runCatching { nsd.stopServiceDiscovery(listener) }

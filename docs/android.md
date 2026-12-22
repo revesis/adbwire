@@ -29,6 +29,16 @@ The static x86_64 Linux binary was deployed temporarily to `192.0.2.10` and star
 
 Stock `adb connect 127.0.0.1:15666` then reported the phone as `device`, and `adb -s 127.0.0.1:15666 shell` returned `vps-transport-ok`, `test phone` and SDK `30`. Revoking the bridge member through the VPS admin socket made the transport report `device offline`. The temporary VPS directory/process, host bridge, phone test config, and revoked transport were removed afterward; direct wireless ADB remained `device`. This simulates a VPS on the LAN, not Internet DNS/firewall traversal, NAT, IPv6, QUIC or cellular-only operation.
 
+## Public VPS relay test (API 30, ARM64)
+
+The ARM64 static Linux binary was deployed to an cloud VPS at public address `203.0.113.10`. The relay was bound to loopback `127.0.0.1:17443`; nginx stream SNI passthrough exposed it on TCP 443 for `relay.example.org` while existing HTTPS sites were routed to their original backend. The Android device-agent configuration used `203.0.113.10:443` with server name `relay.example.org`; the Linux bridge connected to the same endpoint and registered its host SPKI as a bridge member. Enrollment used the public enrollment listener on TCP 17444. All certificates were development PKI material.
+
+The first phone Wi-Fi network injected `RST Connection prohibit!` after TLS handshake even on port 443 with the real domain name; a second Wi-Fi network allowed the traffic. On the allowed Wi-Fi the device control connection stayed registered and NSD resolved the local `_adb-tls-connect._tcp.` advertisement (port 40019). After tapping the notification Approve action, stock `adb connect 127.0.0.1:15667` reported the phone as `device`, and `adb -s 127.0.0.1:15667 shell` returned `vps-ok` and `test phone`. No `adb reverse` or `local-adbd-port` file was used. This validates public relay traversal on one device/network with development PKI; it does not validate production PKI, cellular-only operation, other vendors/versions or long-duration service survival.
+
+### Local debugging connector crash fix
+
+While approving on the new Wi-Fi, the app crashed because `LocalDebuggingConnector$Probe.finish(null)` called `LinkedBlockingQueue.offer(null)` after the four-second NSD timeout. The queue was changed to transport a non-null wrapper, and `DebugEndpoint.isLocal()` plus NSD callbacks now catch interface/callback exceptions. Logcat confirmed the process no longer exits on timeout; the device agent reported `forward:Timeout` for stale routes and later completed the full public-relay session.
+
 ## Device agent service and UI entry
 
 `DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` uses the explicit port in app-private `local-adbd-port` for USB-initialized TCP debugging only when that file exists, and otherwise performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust. Note that `adb tcpip 5555` makes adbd reachable beyond loopback on the device's network interfaces; the relay does not protect that direct listener.
