@@ -112,4 +112,69 @@ fn bridge_command_binds_persistent_loopback_port_with_development_certificates()
         0o600
     );
     drop(child);
+
+    let devices = Command::new(env!("CARGO_BIN_EXE_adbwire"))
+        .args(["devices", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(devices.status.success());
+    let devices_json: serde_json::Value = serde_json::from_slice(&devices.stdout).unwrap();
+    assert_eq!(devices_json["devices"][0]["alias"], "phone");
+    assert_eq!(
+        devices_json["devices"][0]["endpoint"],
+        format!("127.0.0.1:{port}")
+    );
+
+    let endpoint = Command::new(env!("CARGO_BIN_EXE_adbwire"))
+        .args(["endpoint", "--data-dir"])
+        .arg(&data_dir)
+        .args(["phone", "--json"])
+        .output()
+        .unwrap();
+    assert!(endpoint.status.success());
+    let endpoint_json: serde_json::Value = serde_json::from_slice(&endpoint.stdout).unwrap();
+    assert_eq!(endpoint_json["endpoint"], format!("127.0.0.1:{port}"));
+
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fake = bin.join("adb");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' "$@"
+exit 7
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_adbwire"))
+        .env("PATH", path)
+        .args(["adb", "--data-dir"])
+        .arg(&data_dir)
+        .args(["phone", "shell", "echo", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    let lines: Vec<_> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "-s".to_string(),
+            format!("127.0.0.1:{port}"),
+            "shell".to_string(),
+            "echo".to_string(),
+            "hi".to_string()
+        ]
+    );
 }

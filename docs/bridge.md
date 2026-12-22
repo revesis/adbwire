@@ -8,6 +8,16 @@
 - Alias conflicts, explicitly requested ports already assigned to another device, non-loopback bind addresses, invalid aliases and invalid ports are rejected before creating a mapping. `rename` preserves the port while enforcing unique aliases.
 - `BridgeEndpoint` holds the bound loopback `TcpListener` and exposes its mapping, local address and listener for a future bridge runtime.
 
+The CLI exposes the persisted mapping without opening a new listener:
+
+~~~sh
+adbwire devices --data-dir DIR --json
+adbwire endpoint --data-dir DIR ALIAS --json
+adbwire adb --data-dir DIR ALIAS shell getprop ro.product.model
+~~~
+
+`devices` and `endpoint` validate that the optional `--bind` override is loopback (default `127.0.0.1`). `adb` invokes stock `adb -s <loopback-endpoint> ...` with inherited standard streams, no shell interpolation, and returns the child's exit code. It does not implement ADB itself.
+
 `BridgeRuntime::from_endpoint` takes a bound `BridgeEndpoint`, relay address, outer membership client endpoint and inner end-to-end client endpoint. Each accepted local connection gets the next nonzero stream identifier, connects outbound to the relay over membership TLS, sends a bridge route request, completes end-to-end TLS to the device, then copies bytes transparently in both directions with `copy_bidirectional`. Handshake work is bounded by a configurable timeout (5 seconds by default); failures close the local connection. ADB bytes are never interpreted and never cross into a control channel.
 
 The CLI runs a bridge endpoint with explicit development inputs:

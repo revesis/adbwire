@@ -10,7 +10,7 @@ use serde_json::json;
 use std::{
     fs::File,
     io::{self, Read},
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -160,6 +160,35 @@ enum Command {
         bridge_server_name: String,
         #[arg(long)]
         bridge_pin: String,
+    },
+    /// List persisted bridge device mappings.
+    Devices {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a device's persisted loopback endpoint.
+    Endpoint {
+        #[arg(long)]
+        data_dir: PathBuf,
+        alias: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke stock adb against a device's persisted loopback endpoint.
+    Adb {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+        alias: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Run a loopback bridge endpoint with explicit development certificates.
     Bridge {
@@ -481,6 +510,16 @@ fn validate_pin(value: &str, label: &str) -> Result<(), Failure> {
         .filter(|bytes| !bytes.is_empty())
         .map(|_| ())
         .ok_or_else(|| Failure("device_config", format!("{label} must be hex encoded")))
+}
+
+fn mapping_endpoint(bind: IpAddr, port: u16) -> Result<SocketAddr, Failure> {
+    if !bind.is_loopback() {
+        return Err(Failure(
+            "bridge_bind",
+            "bind must be a loopback address".into(),
+        ));
+    }
+    Ok(SocketAddr::new(bind, port))
 }
 
 fn run_pki(command: PkiCommand) -> Result<(), Failure> {
@@ -868,6 +907,92 @@ fn run(cmd: Command) -> Result<(), Failure> {
         },
         Command::Registry(command) => run_registry(command),
         Command::Pki(command) => run_pki(command),
+        Command::Devices {
+            data_dir,
+            bind,
+            json: json_output,
+        } => {
+            if !bind.is_loopback() {
+                return Err(Failure(
+                    "bridge_bind",
+                    "bind must be a loopback address".into(),
+                ));
+            }
+            let store = BridgeStore::open(&data_dir)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let mappings = store
+                .mappings()
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            if json_output {
+                let entries: Vec<_> = mappings
+                    .iter()
+                    .map(|mapping| {
+                        json!({"alias":mapping.alias,
+                            "device_id":encode_hex(mapping.device_id.as_bytes()),
+                            "port":mapping.port,
+                            "endpoint":SocketAddr::new(bind, mapping.port).to_string()})
+                    })
+                    .collect();
+                println!("{}", json!({"ok":true,"devices":entries}));
+            } else if mappings.is_empty() {
+                println!("No bridge devices.");
+            } else {
+                for mapping in mappings {
+                    println!(
+                        "{} {} {} {}",
+                        mapping.alias,
+                        encode_hex(mapping.device_id.as_bytes()),
+                        mapping.port,
+                        SocketAddr::new(bind, mapping.port)
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Endpoint {
+            data_dir,
+            alias,
+            bind,
+            json: json_output,
+        } => {
+            let store = BridgeStore::open(&data_dir)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let mapping = store
+                .find_by_alias(&alias)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let endpoint = mapping_endpoint(bind, mapping.port)?;
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"alias":mapping.alias,
+                    "device_id":encode_hex(mapping.device_id.as_bytes()),
+                    "port":mapping.port,"endpoint":endpoint.to_string()})
+                );
+            } else {
+                println!("{endpoint}");
+            }
+            Ok(())
+        }
+        Command::Adb {
+            data_dir,
+            bind,
+            alias,
+            args,
+        } => {
+            let store = BridgeStore::open(&data_dir)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let mapping = store
+                .find_by_alias(&alias)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let endpoint = mapping_endpoint(bind, mapping.port)?;
+            let status = std::process::Command::new("adb")
+                .arg("-s")
+                .arg(endpoint.to_string())
+                .args(args)
+                .status()
+                .map_err(|error| Failure("adb", error.to_string()))?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
         Command::DeviceBootstrap {
             runtime_dir,
             output,
@@ -1312,6 +1437,8 @@ fn main() -> ExitCode {
             | Command::Pki(PkiCommand::Issue { json: true, .. })
             | Command::DeviceEnroll { json: true, .. }
             | Command::DeviceBootstrap { json: true, .. }
+            | Command::Devices { json: true, .. }
+            | Command::Endpoint { json: true, .. }
     );
     let server = matches!(cmd, Command::Server { .. });
     match run(cmd) {

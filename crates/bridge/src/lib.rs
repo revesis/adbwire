@@ -177,6 +177,28 @@ impl BridgeStore {
         read_mapping(&self.db, device_id)
     }
 
+    pub fn find_by_alias(&self, alias: &str) -> Result<Mapping, Error> {
+        let row: Option<(Vec<u8>, i64)> = self
+            .db
+            .query_row(
+                "SELECT device_id, port FROM devices WHERE alias = ?1",
+                rusqlite::params![alias],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        let Some((device, port)) = row else {
+            return Err(Error::NotFound);
+        };
+        let bytes: [u8; 32] = device.as_slice().try_into().map_err(|_| Error::Storage)?;
+        let device_id = DeviceId::from_bytes(bytes).map_err(|_| Error::Storage)?;
+        Ok(Mapping {
+            device_id,
+            alias: alias.to_owned(),
+            port: u16::try_from(port).map_err(|_| Error::Storage)?,
+        })
+    }
+
     pub fn mappings(&self) -> Result<Vec<Mapping>, Error> {
         let mut statement = self
             .db
