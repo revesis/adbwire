@@ -33,7 +33,7 @@ Stock `adb connect 127.0.0.1:15666` then reported the phone as `device`, and `ad
 
 `DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust.
 
-The Settings screen also has a Device enrollment action that reads `device-enroll.json` from app storage, generates keys/CSRs in app storage, redeems the invite over the server-authenticated enrollment TLS listener and writes the final agent configuration. The bootstrap file must still be placed in app storage in this development build; QR scanning and host approval remain pending.
+The Settings screen also has an Enrollment file picker that copies a user-selected JSON file (up to 64 KiB) into app-private `device-enroll.json` mode 0600, plus a Device enrollment action that reads `device-enroll.json` from app storage, generates keys/CSRs in app storage, redeems the invite over the server-authenticated enrollment TLS listener and writes the final agent configuration. The bootstrap file must still be placed in app storage in this development build; QR scanning and host approval remain pending.
 
 `adbwire device-enroll` now generates the complete development device bundle (keys, certificates, CA and `device-agent.json`) through the private admin socket so manual certificate/SQLite assembly is no longer needed; the output still has to be copied into the app private directory in this development build.
 

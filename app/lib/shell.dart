@@ -194,6 +194,29 @@ class _SettingsPanelState extends State<SettingsPanel> {
     }
   }
 
+  Future<void> importAgent() async {
+    try {
+      final ok = await widget.api.importBootstrap();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ok
+                  ? 'Enrollment file imported.'
+                  : 'Enrollment file was not imported.',
+            ),
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Enrollment file was not imported.')),
+        );
+      }
+    }
+  }
+
   Future<void> enrollAgent() async {
     try {
       final ok = await widget.api.enrollDevice();
@@ -257,9 +280,18 @@ class _SettingsPanelState extends State<SettingsPanel> {
       ),
       const SizedBox(height: 24),
       ListTile(
+        leading: const Icon(Icons.file_open_outlined),
+        title: const Text('Enrollment file'),
+        subtitle: const Text('Select device-enroll.json'),
+        trailing: OutlinedButton(
+          onPressed: importAgent,
+          child: const Text('Choose'),
+        ),
+      ),
+      ListTile(
         leading: const Icon(Icons.verified_user_outlined),
         title: const Text('Device enrollment'),
-        subtitle: const Text('Uses device-enroll.json in app storage'),
+        subtitle: const Text('Uses the imported device-enroll.json'),
         trailing: OutlinedButton(
           onPressed: enrollAgent,
           child: const Text('Enroll'),

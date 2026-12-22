@@ -118,6 +118,8 @@ abstract class DiscoveryApi {
   void stopTimer();
   TimerSnapshot timerSnapshot();
   @async
+  bool importBootstrap();
+  @async
   bool enrollDevice();
   bool startDeviceAgent();
   void stopDeviceAgent();

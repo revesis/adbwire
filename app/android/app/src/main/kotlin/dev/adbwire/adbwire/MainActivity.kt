@@ -7,7 +7,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.os.SystemClock
+import android.system.Os
+import java.io.File
 import java.net.Socket
 import java.net.Proxy
 import android.net.nsd.NsdManager
@@ -86,6 +91,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        bootstrapContinuation = null
         invalidateEndpoint()
         active?.finish(false)
         monitor.stop()
@@ -124,8 +130,68 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override fun timerSnapshot(): TimerSnapshot = TimerService.snapshot()
 
+    private var bootstrapContinuation: kotlinx.coroutines.CancellableContinuation<Boolean>? = null
+
+    override suspend fun importBootstrap(): Boolean = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+        if (bootstrapContinuation != null) {
+            continuation.resume(false, null)
+            return@suspendCancellableCoroutine
+        }
+        bootstrapContinuation = continuation
+        continuation.invokeOnCancellation { bootstrapContinuation = null }
+        try {
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain"))
+                },
+                9001
+            )
+        } catch (_: RuntimeException) {
+            bootstrapContinuation = null
+            continuation.resume(false, null)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == 9001) {
+            val continuation = bootstrapContinuation
+            bootstrapContinuation = null
+            val ok = if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                importBootstrapFile(data.data!!)
+            } else false
+            continuation?.resume(ok, null)
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun importBootstrapFile(uri: Uri): Boolean = try {
+        val bytes = contentResolver.openInputStream(uri)?.use { input ->
+            val output = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > 64 * 1024) return false
+                output.write(buffer, 0, read)
+            }
+            output.toByteArray()
+        } ?: return false
+        if (bytes.isEmpty()) return false
+        val file = File(filesDir, "device-enroll.json")
+        file.writeBytes(bytes)
+        Os.chmod(file.absolutePath, 0b110000000)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
     override suspend fun enrollDevice(): Boolean = withContext(Dispatchers.IO) {
-        DeviceAgent.enroll(java.io.File(filesDir, "device-enroll.json"))
+        DeviceAgent.enroll(File(filesDir, "device-enroll.json"))
     }
 
     override fun startDeviceAgent(): Boolean = DeviceAgentService.requestStart(this)
