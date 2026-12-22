@@ -1,13 +1,17 @@
 use adbwire_identity::{self, Role};
+use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
-use adbwire_route::{DeviceId, Membership, RouteRequest, StreamId};
+use adbwire_route::{DeviceId, RouteRequest, StreamId};
 use adbwire_transport::Endpoint;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
     IsCa, KeyPair, PKCS_ED25519, PublicKeyData,
 };
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use std::num::NonZeroUsize;
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex as StdMutex},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -92,6 +96,63 @@ impl Node {
     }
 }
 
+struct Fixture {
+    _directory: tempfile::TempDir,
+    ca: Authority,
+    relay_member: Node,
+    bridge_member: Node,
+    device_member: Node,
+    device_inner: Node,
+    device_id: DeviceId,
+    registry: Arc<StdMutex<Registry>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let ca = authority();
+        let relay_member = Node::new(&ca, Role::Server);
+        let bridge_member = Node::new(&ca, Role::Bridge);
+        let device_member = Node::new(&ca, Role::Bridge);
+        let device_inner = Node::new(&ca, Role::Server);
+        let device_id = DeviceId::from_bytes([5; 32]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        let mut registry = Registry::open(&data).unwrap();
+        let bridge_token = registry.create_invite(Enrollment::Bridge, 100, 60).unwrap();
+        registry
+            .redeem(&bridge_token, &bridge_member.spki(), 101)
+            .unwrap();
+        let device_token = registry
+            .create_invite(Enrollment::Device(device_id), 100, 60)
+            .unwrap();
+        registry
+            .redeem(&device_token, &device_member.spki(), 101)
+            .unwrap();
+        Self {
+            _directory: directory,
+            ca,
+            relay_member,
+            bridge_member,
+            device_member,
+            device_inner,
+            device_id,
+            registry: Arc::new(StdMutex::new(registry)),
+        }
+    }
+
+    fn relay_endpoint(&self) -> Endpoint {
+        let pins = self
+            .registry
+            .lock()
+            .unwrap()
+            .membership()
+            .unwrap()
+            .peer_spkis();
+        self.relay_member
+            .endpoint_with_peers(vec![self.ca.der().clone()], pins)
+    }
+}
+
 fn make_payload(length: usize, marker: &[u8], seed: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; length];
     for (index, byte) in bytes.iter_mut().enumerate() {
@@ -101,35 +162,39 @@ fn make_payload(length: usize, marker: &[u8], seed: usize) -> Vec<u8> {
     bytes
 }
 
-#[tokio::test]
-async fn loopback_relay_authenticates_members_and_forwards_inner_tls() {
-    let ca = authority();
-    let relay_member = Node::new(&ca, Role::Server);
-    let bridge_member = Node::new(&ca, Role::Bridge);
-    let device_member = Node::new(&ca, Role::Bridge);
-    let device_inner = Node::new(&ca, Role::Server);
-    let device_id = DeviceId::from_bytes([5; 32]).unwrap();
-    let stream_id = StreamId::new(77).unwrap();
+fn outer_endpoint(fixture: &Fixture, member: &Node) -> Endpoint {
+    member.endpoint(vec![fixture.ca.der().clone()], &fixture.relay_member.spki())
+}
 
-    let mut membership = Membership::new();
-    membership.add_bridge(bridge_member.spki()).unwrap();
-    membership
-        .add_device(device_member.spki(), device_id)
-        .unwrap();
-    let relay_endpoint =
-        relay_member.endpoint_with_peers(vec![ca.der().clone()], membership.peer_spkis());
-    let bridge_outer = bridge_member.endpoint(vec![ca.der().clone()], &relay_member.spki());
-    let device_outer = device_member.endpoint(vec![ca.der().clone()], &relay_member.spki());
-    let bridge_inner = bridge_member.endpoint(vec![ca.der().clone()], &device_inner.spki());
-    let server_inner = device_inner.endpoint(vec![ca.der().clone()], &bridge_member.spki());
-    let relay_pin = relay_member.spki();
-    let bridge_pin = bridge_member.spki();
-    let device_inner_pin = device_inner.spki();
+fn inner_bridge_endpoint(fixture: &Fixture) -> Endpoint {
+    fixture
+        .bridge_member
+        .endpoint(vec![fixture.ca.der().clone()], &fixture.device_inner.spki())
+}
+
+fn inner_device_endpoint(fixture: &Fixture) -> Endpoint {
+    fixture.device_inner.endpoint(
+        vec![fixture.ca.der().clone()],
+        &fixture.bridge_member.spki(),
+    )
+}
+
+#[tokio::test]
+async fn loopback_relay_authenticates_registry_members_and_forwards_inner_tls() {
+    let fixture = Fixture::new();
+    let bridge_outer = outer_endpoint(&fixture, &fixture.bridge_member);
+    let device_outer = outer_endpoint(&fixture, &fixture.device_member);
+    let bridge_inner = inner_bridge_endpoint(&fixture);
+    let server_inner = inner_device_endpoint(&fixture);
+    let relay_pin = fixture.relay_member.spki();
+    let bridge_pin = fixture.bridge_member.spki();
+    let device_inner_pin = fixture.device_inner.spki();
+    let stream_id = StreamId::new(77).unwrap();
 
     let relay = Relay::bind(
         "127.0.0.1:0".parse().unwrap(),
-        relay_endpoint,
-        membership,
+        fixture.relay_endpoint(),
+        fixture.registry.clone(),
         NonZeroUsize::new(2).unwrap(),
     )
     .await
@@ -146,7 +211,7 @@ async fn loopback_relay_authenticates_members_and_forwards_inner_tls() {
             let stream = TcpStream::connect(address).await.unwrap();
             let mut outer = bridge_outer.connect_async(stream).await.unwrap();
             assert_eq!(outer.peer_spki(), relay_pin.as_slice());
-            RouteRequest::bridge(device_id, stream_id)
+            RouteRequest::bridge(fixture.device_id, stream_id)
                 .write_to_async(&mut outer)
                 .await
                 .unwrap();
@@ -163,7 +228,7 @@ async fn loopback_relay_authenticates_members_and_forwards_inner_tls() {
         let device_task = async {
             let stream = TcpStream::connect(address).await.unwrap();
             let mut outer = device_outer.connect_async(stream).await.unwrap();
-            RouteRequest::device(device_id, stream_id)
+            RouteRequest::device(fixture.device_id, stream_id)
                 .write_to_async(&mut outer)
                 .await
                 .unwrap();
@@ -182,6 +247,85 @@ async fn loopback_relay_authenticates_members_and_forwards_inner_tls() {
     timeout(Duration::from_secs(10), transfer)
         .await
         .expect("relay transfer timed out");
+    serve_task.abort();
+    let _ = serve_task.await;
+}
+
+#[tokio::test]
+async fn revocation_closes_active_route_and_blocks_new_members() {
+    let fixture = Fixture::new();
+    let bridge_outer = outer_endpoint(&fixture, &fixture.bridge_member);
+    let device_outer = outer_endpoint(&fixture, &fixture.device_member);
+    let bridge_inner = inner_bridge_endpoint(&fixture);
+    let server_inner = inner_device_endpoint(&fixture);
+    let stream_id = StreamId::new(78).unwrap();
+
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fixture.relay_endpoint(),
+        fixture.registry.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await
+    .unwrap();
+    let address = relay.local_addr().unwrap();
+    let serve_task = tokio::spawn(relay.serve());
+
+    let setup = async {
+        let bridge_task = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let mut outer = bridge_outer.connect_async(stream).await.unwrap();
+            RouteRequest::bridge(fixture.device_id, stream_id)
+                .write_to_async(&mut outer)
+                .await
+                .unwrap();
+            outer.flush().await.unwrap();
+            bridge_inner.connect_async(outer).await.unwrap()
+        };
+        let device_task = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let mut outer = device_outer.connect_async(stream).await.unwrap();
+            RouteRequest::device(fixture.device_id, stream_id)
+                .write_to_async(&mut outer)
+                .await
+                .unwrap();
+            outer.flush().await.unwrap();
+            server_inner.accept_async(outer).await.unwrap()
+        };
+        tokio::join!(bridge_task, device_task)
+    };
+    let (mut bridge_channel, _device_channel) = timeout(Duration::from_secs(5), setup)
+        .await
+        .expect("initial route handshake timed out");
+
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .revoke(&fixture.device_member.spki())
+        .unwrap();
+    let closed = timeout(Duration::from_secs(2), async {
+        let mut byte = [0u8; 1];
+        bridge_channel.read(&mut byte).await
+    })
+    .await
+    .expect("active route was not closed after revocation");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .revoke(&fixture.bridge_member.spki())
+        .unwrap();
+    let rejected = timeout(Duration::from_secs(2), async {
+        let stream = TcpStream::connect(address).await.unwrap();
+        bridge_outer.connect_async(stream).await
+    })
+    .await
+    .expect("rejected member handshake did not finish");
+    assert!(rejected.is_err());
+
     serve_task.abort();
     let _ = serve_task.await;
 }

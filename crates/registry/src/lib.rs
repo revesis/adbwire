@@ -1,6 +1,7 @@
 //! Persistent relay membership registry. No network listener, enrollment
 //! transport, Android authorization or production certificate issuance.
-use adbwire_route::{DeviceId, MemberKind, Membership};
+use adbwire_route::Membership;
+pub use adbwire_route::{DeviceId, MemberKind};
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
@@ -46,6 +47,25 @@ pub enum Error {
     NotFound,
 }
 
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unsafe => "registry_unsafe",
+            Self::Storage => "registry_storage",
+            Self::Generate => "registry_generate",
+            Self::Ttl => "registry_ttl",
+            Self::Time => "registry_time",
+            Self::Peer => "registry_peer",
+            Self::InviteNotFound => "registry_invite_not_found",
+            Self::InviteExpired => "registry_invite_expired",
+            Self::Revoked => "registry_revoked",
+            Self::AlreadyRegistered => "registry_already_registered",
+            Self::DeviceRegistered => "registry_device_registered",
+            Self::NotFound => "registry_not_found",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Enrollment {
     Bridge,
@@ -56,6 +76,7 @@ pub enum Enrollment {
 pub struct Member {
     pub peer_spki: Vec<u8>,
     pub kind: MemberKind,
+    pub revoked: bool,
 }
 
 /// Short-lived bearer credential. It is returned once and stored only as a hash.
@@ -134,7 +155,12 @@ impl Registry {
                 expires_at INTEGER NOT NULL,
                 CHECK ((kind = 'bridge' AND device_id IS NULL)
                     OR (kind = 'device' AND device_id IS NOT NULL))
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY NOT NULL,
+                value INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', 0);",
         )
         .map_err(|_| Error::Storage)?;
         Ok(Self { db })
@@ -246,10 +272,16 @@ impl Registry {
             params![token_hash.as_ref()],
         )
         .map_err(|_| Error::Storage)?;
+        tx.execute(
+            "UPDATE meta SET value = value + 1 WHERE key = 'revision'",
+            [],
+        )
+        .map_err(|_| Error::Storage)?;
         tx.commit().map_err(|_| Error::Storage)?;
         Ok(Member {
             peer_spki: peer_spki.to_vec(),
             kind: member_kind,
+            revoked: false,
         })
     }
 
@@ -275,6 +307,11 @@ impl Registry {
                 params![peer_spki],
             )
             .map_err(|_| Error::Storage)?;
+            tx.execute(
+                "UPDATE meta SET value = value + 1 WHERE key = 'revision'",
+                [],
+            )
+            .map_err(|_| Error::Storage)?;
         }
         tx.commit().map_err(|_| Error::Storage)?;
         Ok(())
@@ -285,6 +322,56 @@ impl Registry {
         self.db
             .execute("DELETE FROM invites WHERE expires_at <= ?1", params![now])
             .map_err(|_| Error::Storage)
+    }
+
+    pub fn revision(&self) -> Result<u64, Error> {
+        let value: i64 = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key = 'revision'", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| Error::Storage)?;
+        u64::try_from(value).map_err(|_| Error::Storage)
+    }
+
+    pub fn members(&self) -> Result<Vec<Member>, Error> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT peer_spki, kind, device_id, revoked FROM members
+                 ORDER BY rowid",
+            )
+            .map_err(|_| Error::Storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|_| Error::Storage)?;
+        let mut members = Vec::new();
+        for row in rows {
+            let (peer_spki, kind, device_id, revoked) = row.map_err(|_| Error::Storage)?;
+            let kind = match kind.as_str() {
+                "bridge" => MemberKind::Bridge,
+                "device" => {
+                    let raw = device_id.ok_or(Error::Storage)?;
+                    let bytes: [u8; 32] = raw.as_slice().try_into().map_err(|_| Error::Storage)?;
+                    let device = DeviceId::from_bytes(bytes).map_err(|_| Error::Storage)?;
+                    MemberKind::Device(device)
+                }
+                _ => return Err(Error::Storage),
+            };
+            members.push(Member {
+                peer_spki,
+                kind,
+                revoked: revoked != 0,
+            });
+        }
+        Ok(members)
     }
 
     /// Build the current active allowlist. Revoked members are excluded and

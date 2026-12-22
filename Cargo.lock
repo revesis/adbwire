@@ -8,6 +8,7 @@ version = "0.0.1-dev"
 dependencies = [
  "adbwire-config",
  "adbwire-identity",
+ "adbwire-registry",
  "adbwire-server",
  "clap",
  "serde_json",
@@ -75,6 +76,7 @@ name = "adbwire-relay"
 version = "0.0.1-dev"
 dependencies = [
  "adbwire-identity",
+ "adbwire-registry",
  "adbwire-route",
  "adbwire-transport",
  "rcgen",

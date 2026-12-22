@@ -181,6 +181,26 @@ impl Endpoint {
         let connection = ServerConnection::new(config.clone())?.into();
         finish_async(connection, stream, &self.expected_peer_spkis).await
     }
+
+    /// Asynchronous server handshake using a caller-supplied, freshly checked
+    /// pinned-peer allowlist. Each accepted channel reports the matched pin.
+    pub async fn accept_async_with_peers<T>(
+        &self,
+        stream: T,
+        expected_peer_spkis: &[Vec<u8>],
+    ) -> Result<AsyncChannel<T>, Error>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Mode::Server { config } = &self.mode else {
+            return Err(Error::Configuration);
+        };
+        if expected_peer_spkis.is_empty() || expected_peer_spkis.iter().any(Vec::is_empty) {
+            return Err(Error::Configuration);
+        }
+        let connection = ServerConnection::new(config.clone())?.into();
+        finish_async(connection, stream, expected_peer_spkis).await
+    }
 }
 
 fn verify_peer(connection: &Connection, expected_spkis: &[Vec<u8>]) -> Result<Vec<u8>, Error> {

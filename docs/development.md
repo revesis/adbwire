@@ -16,7 +16,7 @@ Run the full host-side check, including Rust formatting, linting, tests, Flutter
 scripts/check-all.sh
 ~~~
 
-This script does not install an APK or touch a device. The last command in the first block builds a Rust library only. It does not produce a JNI shared library or an APK. The [authenticated transport](transport.md) has host-only tests with `cargo test --locked -p adbwire-transport`, the [route skeleton](route.md) has local tests with `cargo test --locked -p adbwire-route`, the [loopback relay](relay.md) has local tests with `cargo test --locked -p adbwire-relay`, and the [membership registry](registry.md) has local tests with `cargo test --locked -p adbwire-registry`. The Android milestone also needs Flutter stable, JDK 17, Android SDK platform and build tools, and an NDK. Keep local tools and device credentials outside version control.
+This script does not install an APK or touch a device. The last command in the first block builds a Rust library only. It does not produce a JNI shared library or an APK. The [authenticated transport](transport.md) has host-only tests with `cargo test --locked -p adbwire-transport`, the [route skeleton](route.md) has local tests with `cargo test --locked -p adbwire-route`, the [loopback relay](relay.md) has local tests with `cargo test --locked -p adbwire-relay`, the [membership registry](registry.md) has local tests with `cargo test --locked -p adbwire-registry`, and CLI registry management is covered by `cargo test --locked -p adbwire`. The Android milestone also needs Flutter stable, JDK 17, Android SDK platform and build tools, and an NDK. Keep local tools and device credentials outside version control.
 
 ## Local tools
 

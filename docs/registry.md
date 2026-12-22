@@ -15,9 +15,22 @@ Two tables are stored:
 
 `Registry::create_invite` accepts `Enrollment::Bridge` or `Enrollment::Device(DeviceId)`, a caller-supplied Unix timestamp in seconds and a lifetime from 1 through 600 seconds. `Registry::redeem` runs an immediate SQLite transaction: it rejects missing, expired or reused invitations, existing active members, previously revoked peers and duplicate device identifiers, then inserts the member and deletes the invitation atomically. A failed redemption does not partially register a member or consume the invitation.
 
-`Registry::revoke` marks a registered peer revoked while retaining its record. `Registry::membership` builds an `adbwire_route::Membership` allowlist from active records only, so revoked and unregistered peers are excluded from the next allowlist supplied to `Endpoint::new_with_peers`. `prune_expired` removes expired invitations.
+`Registry::revoke` marks a registered peer revoked while retaining its record. `Registry::membership` builds an `adbwire_route::Membership` allowlist from active records only, so revoked and unregistered peers are excluded from the next allowlist supplied to `Endpoint::new_with_peers` or `Endpoint::accept_async_with_peers`. `revision` increments on successful redemption and effective revocation so a running loopback relay can detect changes. `members` lists active and revoked records. `prune_expired` removes expired invitations.
 
-The current `adbwire-relay` loopback test takes a membership snapshot at bind time and does not read this registry yet. Live revocation propagation into a running relay, enrollment over a network, certificate issuance and rotation, administration CLI/API and production trust-curve choices remain unimplemented.
+The [loopback relay](relay.md) now reads the registry for each accepted connection and polls the revision to close pending and active routes of revoked members. Enrollment over a network, certificate issuance and rotation, a private admin socket/API, live TLS certificate revocation and production trust-curve choices remain unimplemented.
+
+## Local management commands
+
+The `adbwire` CLI accesses the registry directly through the private data directory; it launches no listener and opens no admin network port.
+
+~~~sh
+adbwire registry invite --dir DIR --role bridge --ttl 300 --json
+adbwire registry invite --dir DIR --role device --device-id HEX64 --ttl 300 --json
+adbwire registry list --dir DIR --json
+adbwire registry revoke --dir DIR --peer-spki HEX --json
+~~~
+
+The invitation token is printed once on stdout and stored only as its hash. Treat it as a one-time bearer secret. The device role requires a 64-character hexadecimal nonzero device identifier. CLI redemption is intentionally absent until an authenticated enrollment transport exists.
 
 ## Host test evidence
 

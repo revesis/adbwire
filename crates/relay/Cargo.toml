@@ -6,10 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+adbwire-registry = { path = "../registry" }
 adbwire-route = { path = "../route" }
 adbwire-transport = { path = "../transport" }
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 adbwire-identity = { path = "../identity" }

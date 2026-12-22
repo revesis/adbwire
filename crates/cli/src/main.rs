@@ -1,5 +1,6 @@
 use adbwire_config::{self as config, Config};
 use adbwire_identity as identity;
+use adbwire_registry::{Enrollment, MemberKind, Registry};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::{
@@ -7,6 +8,7 @@ use std::{
     io::{self, Read},
     path::PathBuf,
     process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -46,6 +48,58 @@ enum Command {
     /// Query a local management service.
     #[command(subcommand)]
     Admin(AdminCommand),
+    /// Manage the private relay membership registry (local files only).
+    #[command(subcommand)]
+    Registry(RegistryCommand),
+}
+
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// Create a short-lived single-use enrollment invitation.
+    Invite {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        role: RegistryRole,
+        /// 64 hexadecimal characters for a device member.
+        #[arg(long)]
+        device_id: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List registered members, including revoked records.
+    List {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a registered member by full SPKI hex.
+    Revoke {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        peer_spki: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RegistryRole {
+    Bridge,
+    Device,
+}
+
+impl RegistryRole {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bridge => "bridge",
+            Self::Device => "device",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -131,6 +185,174 @@ fn runtime_path(dir: Option<PathBuf>) -> Result<PathBuf, Failure> {
     .ok_or_else(|| Failure("runtime_dir", "set --runtime-dir or XDG_RUNTIME_DIR".into()))
 }
 
+fn decode_hex(value: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    if value.is_empty() || !value.len().is_multiple_of(2) || value.len() / 2 > max_bytes {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        output.push(((high << 4) | low) as u8);
+    }
+    Some(output)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(output, "{byte:02x}").unwrap();
+    }
+    output
+}
+
+fn registry_error(error: adbwire_registry::Error) -> Failure {
+    Failure(error.code(), error.to_string())
+}
+
+fn registry_role(kind: MemberKind) -> &'static str {
+    match kind {
+        MemberKind::Bridge => "bridge",
+        MemberKind::Device(_) => "device",
+    }
+}
+
+fn run_registry(command: RegistryCommand) -> Result<(), Failure> {
+    match command {
+        RegistryCommand::Invite {
+            dir,
+            role,
+            device_id,
+            ttl,
+            json: json_output,
+        } => {
+            let enrollment = match (role, device_id) {
+                (RegistryRole::Bridge, None) => Enrollment::Bridge,
+                (RegistryRole::Bridge, Some(_)) => {
+                    return Err(Failure(
+                        "registry_args",
+                        "bridge invitations must not include --device-id".into(),
+                    ));
+                }
+                (RegistryRole::Device, None) => {
+                    return Err(Failure(
+                        "registry_args",
+                        "device invitations require --device-id".into(),
+                    ));
+                }
+                (RegistryRole::Device, Some(value)) => {
+                    let bytes = decode_hex(&value, 32)
+                        .filter(|bytes| bytes.len() == 32)
+                        .ok_or_else(|| {
+                            Failure(
+                                "registry_args",
+                                "device id must be 64 hexadecimal characters".into(),
+                            )
+                        })?;
+                    let bytes: [u8; 32] = bytes.try_into().unwrap();
+                    let device = adbwire_registry::DeviceId::from_bytes(bytes).map_err(|_| {
+                        Failure("registry_args", "device id must not be all zero".into())
+                    })?;
+                    Enrollment::Device(device)
+                }
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Failure("registry_time", "system clock is before epoch".into()))?
+                .as_secs();
+            let mut registry = Registry::open(&dir).map_err(registry_error)?;
+            let token = registry
+                .create_invite(enrollment, now, ttl)
+                .map_err(registry_error)?;
+            let token_hex = encode_hex(token.as_bytes());
+            let device_hex = match enrollment {
+                Enrollment::Bridge => None,
+                Enrollment::Device(device) => Some(encode_hex(device.as_bytes())),
+            };
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"role":role.name(),"token":token_hex,
+                        "device_id":device_hex,"ttl":ttl,"expires":now.saturating_add(ttl)})
+                );
+            } else {
+                println!(
+                    "Role: {}\nToken: {}\nTTL: {ttl}s\nThis token is shown once and stored only as a hash.",
+                    role.name(),
+                    token_hex
+                );
+            }
+            Ok(())
+        }
+        RegistryCommand::List {
+            dir,
+            json: json_output,
+        } => {
+            let registry = Registry::open(&dir).map_err(registry_error)?;
+            let members = registry.members().map_err(registry_error)?;
+            if json_output {
+                let entries: Vec<_> = members
+                    .iter()
+                    .map(|member| {
+                        let device = match member.kind {
+                            MemberKind::Bridge => None,
+                            MemberKind::Device(device) => Some(encode_hex(device.as_bytes())),
+                        };
+                        json!({"peer_spki":encode_hex(&member.peer_spki),
+                            "role":registry_role(member.kind),
+                            "device_id":device,"revoked":member.revoked})
+                    })
+                    .collect();
+                println!("{}", json!({"ok":true,"members":entries}));
+            } else if members.is_empty() {
+                println!("No registered members.");
+            } else {
+                for member in members {
+                    let device = match member.kind {
+                        MemberKind::Bridge => "-".into(),
+                        MemberKind::Device(device) => encode_hex(device.as_bytes()),
+                    };
+                    println!(
+                        "{} {} {} {}",
+                        registry_role(member.kind),
+                        encode_hex(&member.peer_spki),
+                        device,
+                        if member.revoked { "revoked" } else { "active" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        RegistryCommand::Revoke {
+            dir,
+            peer_spki,
+            json: json_output,
+        } => {
+            let peer_spki = decode_hex(&peer_spki, 4096)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| {
+                    Failure(
+                        "registry_args",
+                        "peer SPKI must be hex encoded and at most 4096 bytes".into(),
+                    )
+                })?;
+            let mut registry = Registry::open(&dir).map_err(registry_error)?;
+            registry.revoke(&peer_spki).map_err(registry_error)?;
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"revoked":true,"peer_spki":encode_hex(&peer_spki)})
+                );
+            } else {
+                println!("Revoked member: {}", encode_hex(&peer_spki));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run(cmd: Command) -> Result<(), Failure> {
     match cmd {
         Command::Identity {
@@ -190,6 +412,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             }
             Ok(())
         }
+        Command::Registry(command) => run_registry(command),
         Command::Config(ConfigCommand::Example { role }) => {
             print!(
                 "{}",
@@ -227,10 +450,13 @@ fn run(cmd: Command) -> Result<(), Failure> {
 fn main() -> ExitCode {
     let cmd = Cli::parse().command;
     let json_output = matches!(
-        cmd,
+        &cmd,
         Command::Identity { json: true, .. }
             | Command::Admin(AdminCommand::Status { json: true, .. })
             | Command::Config(ConfigCommand::Check { json: true, .. })
+            | Command::Registry(RegistryCommand::Invite { json: true, .. })
+            | Command::Registry(RegistryCommand::List { json: true, .. })
+            | Command::Registry(RegistryCommand::Revoke { json: true, .. })
     );
     let server = matches!(cmd, Command::Server { .. });
     match run(cmd) {

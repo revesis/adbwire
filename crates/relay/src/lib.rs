@@ -1,15 +1,26 @@
 //! Loopback-only relay ingress for host testing.
-//! No public listener, enrollment, persistence or Android integration.
+//! No public listener, enrollment transport, certificate issuance or Android integration.
+use adbwire_registry::Registry;
 use adbwire_route::{
     DeviceId, Error as RouteError, Membership, PeerKind, RouteLease, RouteRequest, Router, StreamId,
 };
 use adbwire_transport::{AsyncChannel, Endpoint};
-use std::{collections::HashMap, io, net::SocketAddr, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::watch,
+    time::MissedTickBehavior,
 };
+
+type RouteKey = (DeviceId, StreamId);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -21,20 +32,37 @@ pub enum Error {
     Transport(#[from] adbwire_transport::Error),
     #[error("relay route request failed")]
     Route(#[from] RouteError),
+    #[error("relay registry failed")]
+    Registry(#[from] adbwire_registry::Error),
+    #[error("relay state is unavailable")]
+    State,
 }
 
 struct PendingLeg {
     kind: PeerKind,
+    peer_spki: Vec<u8>,
     reader: ReadHalf<AsyncChannel<TcpStream>>,
     writer: WriteHalf<AsyncChannel<TcpStream>>,
+}
+
+struct ActiveRoute {
+    bridge_pin: Vec<u8>,
+    device_pin: Vec<u8>,
+    shutdown: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<RouteKey, PendingLeg>,
+    active: HashMap<RouteKey, ActiveRoute>,
 }
 
 pub struct Relay {
     listener: TcpListener,
     endpoint: Arc<Endpoint>,
-    membership: Arc<Membership>,
+    registry: Arc<StdMutex<Registry>>,
     router: Arc<Router>,
-    pending: Arc<Mutex<HashMap<(DeviceId, StreamId), PendingLeg>>>,
+    state: Arc<StdMutex<State>>,
     max_routes: usize,
 }
 
@@ -42,7 +70,7 @@ impl Relay {
     pub async fn bind(
         bind: SocketAddr,
         endpoint: Endpoint,
-        membership: Membership,
+        registry: Arc<StdMutex<Registry>>,
         max_routes: NonZeroUsize,
     ) -> Result<Self, Error> {
         ensure_loopback(bind)?;
@@ -50,9 +78,9 @@ impl Relay {
         Ok(Self {
             listener,
             endpoint: Arc::new(endpoint),
-            membership: Arc::new(membership),
+            registry,
             router: Arc::new(Router::new(max_routes)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(StdMutex::new(State::default())),
             max_routes: max_routes.get(),
         })
     }
@@ -65,20 +93,66 @@ impl Relay {
         let Self {
             listener,
             endpoint,
-            membership,
+            registry,
             router,
-            pending,
+            state,
             max_routes,
         } = self;
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_revision = {
+            let registry = registry.lock().map_err(|_| Error::State)?;
+            registry.revision()?
+        };
         loop {
-            let (stream, _) = listener.accept().await?;
-            let endpoint = Arc::clone(&endpoint);
-            let membership = Arc::clone(&membership);
-            let router = Arc::clone(&router);
-            let pending = Arc::clone(&pending);
-            tokio::spawn(async move {
-                let _ = handle_leg(stream, endpoint, membership, router, pending, max_routes).await;
-            });
+            tokio::select! {
+                incoming = listener.accept() => {
+                    let (stream, _) = incoming?;
+                    let endpoint = Arc::clone(&endpoint);
+                    let registry = Arc::clone(&registry);
+                    let router = Arc::clone(&router);
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let _ = handle_leg(
+                            stream, endpoint, registry, router, state, max_routes,
+                        ).await;
+                    });
+                }
+                _ = ticker.tick() => {
+                    let (revision, membership) = {
+                        let registry = registry.lock().map_err(|_| Error::State)?;
+                        (registry.revision()?, registry.membership()?)
+                    };
+                    if revision != last_revision {
+                        last_revision = revision;
+                        let allowed = membership.peer_spkis();
+                        let mut state = state.lock().map_err(|_| Error::State)?;
+                        state.pending.retain(|_, leg| {
+                            allowed
+                                .iter()
+                                .any(|pin| pin.as_slice() == leg.peer_spki.as_slice())
+                        });
+                        let revoked: Vec<RouteKey> = state
+                            .active
+                            .iter()
+                            .filter_map(|(key, route)| {
+                                let bridge_ok = allowed
+                                    .iter()
+                                    .any(|pin| pin.as_slice() == route.bridge_pin.as_slice());
+                                let device_ok = allowed
+                                    .iter()
+                                    .any(|pin| pin.as_slice() == route.device_pin.as_slice());
+                                (!bridge_ok || !device_ok).then_some(*key)
+                            })
+                            .collect();
+                        for key in revoked {
+                            if let Some(route) = state.active.remove(&key) {
+                                let _ = route.shutdown.send(true);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -86,33 +160,39 @@ impl Relay {
 async fn handle_leg(
     stream: TcpStream,
     endpoint: Arc<Endpoint>,
-    membership: Arc<Membership>,
+    registry: Arc<StdMutex<Registry>>,
     router: Arc<Router>,
-    pending: Arc<Mutex<HashMap<(DeviceId, StreamId), PendingLeg>>>,
+    state: Arc<StdMutex<State>>,
     max_routes: usize,
 ) -> Result<(), Error> {
-    let mut channel = endpoint.accept_async(stream).await?;
+    let membership: Membership = {
+        let registry = registry.lock().map_err(|_| Error::State)?;
+        registry.membership()?
+    };
+    let peer_pins = membership.peer_spkis();
+    let mut channel = endpoint.accept_async_with_peers(stream, &peer_pins).await?;
     let peer_spki = channel.peer_spki().to_vec();
     let request = RouteRequest::read_from_async(&mut channel).await?;
     membership.admit(&peer_spki, request)?;
     let (reader, writer) = tokio::io::split(channel);
     let key = (request.device, request.stream);
     let existing = {
-        let mut pending = pending.lock().await;
-        if let Some(existing) = pending.remove(&key) {
+        let mut state = state.lock().map_err(|_| Error::State)?;
+        if let Some(existing) = state.pending.remove(&key) {
             if existing.kind == request.kind {
-                pending.insert(key, existing);
+                state.pending.insert(key, existing);
                 return Err(RouteError::Duplicate.into());
             }
             existing
         } else {
-            if pending.len() + router.active_routes() >= max_routes {
+            if state.pending.len() + state.active.len() >= max_routes {
                 return Err(RouteError::Limit.into());
             }
-            pending.insert(
+            state.pending.insert(
                 key,
                 PendingLeg {
                     kind: request.kind,
+                    peer_spki,
                     reader,
                     writer,
                 },
@@ -121,24 +201,72 @@ async fn handle_leg(
         }
     };
     let lease: RouteLease = router.reserve(request.device, request.stream)?;
-    let (bridge_reader, bridge_writer, device_reader, device_writer) =
+    let (bridge_reader, bridge_writer, device_reader, device_writer, bridge_pin, device_pin) =
         match (existing.kind, request.kind) {
-            (PeerKind::Bridge, PeerKind::Device) => {
-                (existing.reader, existing.writer, reader, writer)
-            }
-            (PeerKind::Device, PeerKind::Bridge) => {
-                (reader, writer, existing.reader, existing.writer)
-            }
+            (PeerKind::Bridge, PeerKind::Device) => (
+                existing.reader,
+                existing.writer,
+                reader,
+                writer,
+                existing.peer_spki,
+                peer_spki,
+            ),
+            (PeerKind::Device, PeerKind::Bridge) => (
+                reader,
+                writer,
+                existing.reader,
+                existing.writer,
+                peer_spki,
+                existing.peer_spki,
+            ),
             _ => return Err(RouteError::Role.into()),
         };
-    tokio::spawn(async move {
-        let _lease = lease;
-        tokio::join!(
-            copy(bridge_reader, device_writer),
-            copy(device_reader, bridge_writer),
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    {
+        let mut state = state.lock().map_err(|_| Error::State)?;
+        state.active.insert(
+            key,
+            ActiveRoute {
+                bridge_pin,
+                device_pin,
+                shutdown,
+            },
         );
+    }
+    tokio::spawn(async move {
+        let _guard = ActiveGuard {
+            state,
+            key,
+            _lease: lease,
+        };
+        let forward = async {
+            tokio::join!(
+                copy(bridge_reader, device_writer),
+                copy(device_reader, bridge_writer),
+            );
+        };
+        tokio::select! {
+            _ = forward => {}
+            _ = async {
+                let _ = shutdown_rx.wait_for(|closed| *closed).await;
+            } => {}
+        }
     });
     Ok(())
+}
+
+struct ActiveGuard {
+    state: Arc<StdMutex<State>>,
+    key: RouteKey,
+    _lease: RouteLease,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active.remove(&self.key);
+        }
+    }
 }
 
 async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut reader: R, mut writer: W) {
