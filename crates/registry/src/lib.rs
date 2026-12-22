@@ -1,0 +1,329 @@
+//! Persistent relay membership registry. No network listener, enrollment
+//! transport, Android authorization or production certificate issuance.
+use adbwire_route::{DeviceId, MemberKind, Membership};
+use ring::{
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rustix::process::geteuid;
+use std::{
+    fs::{self, DirBuilder, Permissions},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::Path,
+};
+use zeroize::Zeroizing;
+
+pub const TOKEN_BYTES: usize = 32;
+pub const MAX_INVITE_TTL_SECS: u64 = 600;
+const MAX_SPKI_BYTES: usize = 4096;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("registry data directory or database is unsafe")]
+    Unsafe,
+    #[error("registry storage operation failed")]
+    Storage,
+    #[error("could not generate enrollment token")]
+    Generate,
+    #[error("invalid enrollment lifetime")]
+    Ttl,
+    #[error("time value is out of range")]
+    Time,
+    #[error("invalid peer public key")]
+    Peer,
+    #[error("enrollment invitation was not found")]
+    InviteNotFound,
+    #[error("enrollment invitation has expired")]
+    InviteExpired,
+    #[error("peer identity is revoked")]
+    Revoked,
+    #[error("peer identity is already registered")]
+    AlreadyRegistered,
+    #[error("device identifier is already registered")]
+    DeviceRegistered,
+    #[error("member was not found")]
+    NotFound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Enrollment {
+    Bridge,
+    Device(DeviceId),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Member {
+    pub peer_spki: Vec<u8>,
+    pub kind: MemberKind,
+}
+
+/// Short-lived bearer credential. It is returned once and stored only as a hash.
+pub struct EnrollmentToken(Zeroizing<Vec<u8>>);
+
+impl EnrollmentToken {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn from_bytes(bytes: [u8; TOKEN_BYTES]) -> Self {
+        Self(Zeroizing::new(bytes.to_vec()))
+    }
+}
+
+pub struct Registry {
+    db: Connection,
+}
+
+fn private_dir(path: &Path) -> Result<(), Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::Unsafe);
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| Error::Unsafe)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Unsafe)?;
+    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(Error::Unsafe);
+    }
+    Ok(())
+}
+
+fn check_database(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.uid() != geteuid().as_raw()
+                || meta.mode() & 0o077 != 0
+            {
+                return Err(Error::Unsafe);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Unsafe),
+    }
+}
+
+impl Registry {
+    pub fn open(data_dir: &Path) -> Result<Self, Error> {
+        private_dir(data_dir)?;
+        let path = data_dir.join("registry.db");
+        check_database(&path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let db = Connection::open_with_flags(&path, flags).map_err(|_| Error::Storage)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).map_err(|_| Error::Storage)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS members (
+                peer_spki BLOB PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('bridge', 'device')),
+                device_id BLOB UNIQUE,
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+                CHECK ((kind = 'bridge' AND device_id IS NULL)
+                    OR (kind = 'device' AND device_id IS NOT NULL))
+            );
+            CREATE TABLE IF NOT EXISTS invites (
+                token_hash BLOB PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('bridge', 'device')),
+                device_id BLOB,
+                expires_at INTEGER NOT NULL,
+                CHECK ((kind = 'bridge' AND device_id IS NULL)
+                    OR (kind = 'device' AND device_id IS NOT NULL))
+            );",
+        )
+        .map_err(|_| Error::Storage)?;
+        Ok(Self { db })
+    }
+
+    pub fn create_invite(
+        &mut self,
+        role: Enrollment,
+        now_unix_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<EnrollmentToken, Error> {
+        if ttl_secs == 0 || ttl_secs > MAX_INVITE_TTL_SECS {
+            return Err(Error::Ttl);
+        }
+        let expires = now_unix_secs.checked_add(ttl_secs).ok_or(Error::Time)?;
+        let expires_at = i64::try_from(expires).map_err(|_| Error::Time)?;
+        let mut raw = Zeroizing::new(vec![0u8; TOKEN_BYTES]);
+        SystemRandom::new()
+            .fill(&mut raw[..])
+            .map_err(|_| Error::Generate)?;
+        let token_hash = digest(&SHA256, &raw);
+        let (kind, device_id) = match role {
+            Enrollment::Bridge => ("bridge", None),
+            Enrollment::Device(device) => ("device", Some(device.as_bytes().to_vec())),
+        };
+        self.db
+            .execute(
+                "INSERT INTO invites (token_hash, kind, device_id, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![token_hash.as_ref(), kind, device_id, expires_at],
+            )
+            .map_err(|_| Error::Storage)?;
+        Ok(EnrollmentToken(raw))
+    }
+
+    pub fn redeem(
+        &mut self,
+        token: &EnrollmentToken,
+        peer_spki: &[u8],
+        now_unix_secs: u64,
+    ) -> Result<Member, Error> {
+        if peer_spki.is_empty() || peer_spki.len() > MAX_SPKI_BYTES {
+            return Err(Error::Peer);
+        }
+        let now = i64::try_from(now_unix_secs).map_err(|_| Error::Time)?;
+        let token_hash = digest(&SHA256, token.as_bytes());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Storage)?;
+        let invite: Option<(String, Option<Vec<u8>>, i64)> = tx
+            .query_row(
+                "SELECT kind, device_id, expires_at FROM invites WHERE token_hash = ?1",
+                params![token_hash.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        let Some((kind, device_id, expires_at)) = invite else {
+            return Err(Error::InviteNotFound);
+        };
+        if now >= expires_at {
+            return Err(Error::InviteExpired);
+        }
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT revoked FROM members WHERE peer_spki = ?1",
+                params![peer_spki],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        if let Some(revoked) = existing {
+            return Err(if revoked != 0 {
+                Error::Revoked
+            } else {
+                Error::AlreadyRegistered
+            });
+        }
+        let member_kind = match kind.as_str() {
+            "bridge" => MemberKind::Bridge,
+            "device" => {
+                let raw = device_id.as_deref().ok_or(Error::Storage)?;
+                let bytes: [u8; 32] = raw.try_into().map_err(|_| Error::Storage)?;
+                let device = DeviceId::from_bytes(bytes).map_err(|_| Error::Storage)?;
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM members WHERE device_id = ?1",
+                        params![raw],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| Error::Storage)?;
+                if exists.is_some() {
+                    return Err(Error::DeviceRegistered);
+                }
+                MemberKind::Device(device)
+            }
+            _ => return Err(Error::Storage),
+        };
+        tx.execute(
+            "INSERT INTO members (peer_spki, kind, device_id, revoked)
+             VALUES (?1, ?2, ?3, 0)",
+            params![peer_spki, kind, device_id],
+        )
+        .map_err(|_| Error::Storage)?;
+        tx.execute(
+            "DELETE FROM invites WHERE token_hash = ?1",
+            params![token_hash.as_ref()],
+        )
+        .map_err(|_| Error::Storage)?;
+        tx.commit().map_err(|_| Error::Storage)?;
+        Ok(Member {
+            peer_spki: peer_spki.to_vec(),
+            kind: member_kind,
+        })
+    }
+
+    pub fn revoke(&mut self, peer_spki: &[u8]) -> Result<(), Error> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Storage)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT revoked FROM members WHERE peer_spki = ?1",
+                params![peer_spki],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        let Some(revoked) = existing else {
+            return Err(Error::NotFound);
+        };
+        if revoked == 0 {
+            tx.execute(
+                "UPDATE members SET revoked = 1 WHERE peer_spki = ?1",
+                params![peer_spki],
+            )
+            .map_err(|_| Error::Storage)?;
+        }
+        tx.commit().map_err(|_| Error::Storage)?;
+        Ok(())
+    }
+
+    pub fn prune_expired(&mut self, now_unix_secs: u64) -> Result<usize, Error> {
+        let now = i64::try_from(now_unix_secs).map_err(|_| Error::Time)?;
+        self.db
+            .execute("DELETE FROM invites WHERE expires_at <= ?1", params![now])
+            .map_err(|_| Error::Storage)
+    }
+
+    /// Build the current active allowlist. Revoked members are excluded and
+    /// the result can be supplied directly to the transport endpoint.
+    pub fn membership(&self) -> Result<Membership, Error> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT peer_spki, kind, device_id FROM members
+                 WHERE revoked = 0 ORDER BY rowid",
+            )
+            .map_err(|_| Error::Storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })
+            .map_err(|_| Error::Storage)?;
+        let mut membership = Membership::new();
+        for row in rows {
+            let (peer_spki, kind, device_id) = row.map_err(|_| Error::Storage)?;
+            match kind.as_str() {
+                "bridge" => membership
+                    .add_bridge(peer_spki)
+                    .map_err(|_| Error::Storage)?,
+                "device" => {
+                    let raw = device_id.ok_or(Error::Storage)?;
+                    let bytes: [u8; 32] = raw.as_slice().try_into().map_err(|_| Error::Storage)?;
+                    let device = DeviceId::from_bytes(bytes).map_err(|_| Error::Storage)?;
+                    membership
+                        .add_device(peer_spki, device)
+                        .map_err(|_| Error::Storage)?;
+                }
+                _ => return Err(Error::Storage),
+            }
+        }
+        Ok(membership)
+    }
+}

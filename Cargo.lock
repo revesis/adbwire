@@ -58,6 +58,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "adbwire-registry"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-route",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "adbwire-relay"
 version = "0.0.1-dev"
 dependencies = [

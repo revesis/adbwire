@@ -24,7 +24,8 @@ stock adb -> loopback bridge                   phone agent -> local adbd
 | Linux CLI and server | [Configuration](configuration.md), [local management](server.md), SQLite and [Podman](../deploy/README.md) | Relay listener or bridge process |
 | Identity | [Linux provisioning and offline TLS tests](identity.md) | Distributed trust or production authentication |
 | Transport | [Authenticated TLS 1.3 local byte channels and server member allowlists](transport.md) | Listeners, production certificates, enrollment, QUIC/TCP fallback or runtime integration |
-| Route | [Bounded local stream pairing, opaque forwarding and member admission](route.md) | Enrollment, persistence or network runtime |
+| Route | [Bounded local stream pairing, opaque forwarding and member admission](route.md) | Network runtime integration |
+| Registry | [Persistent member records, one-time invitations and revocation allowlists](registry.md) | Enrollment transport, certificate issuance, live runtime reload or CLI/API |
 | Relay ingress | [Loopback member authentication, admission and opaque forwarding](relay.md) | Public listener, CLI integration, enrollment, production certificates or Android runtime |
 | Protocol | [Pure Rust control checks and exclusive gate](protocol.md), [on-device approval rehearsal](android.md#physical-rehearsal-regression-api-30-arm64) | Network codec, durable trust or live session enforcement |
 | Android | [Discovery and one local TCP connect on API 30](android.md) | Authenticated ADB session, pairing, long-lived forwarding or session enforcement |
