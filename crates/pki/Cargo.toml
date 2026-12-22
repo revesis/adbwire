@@ -1,0 +1,19 @@
+[package]
+name = "adbwire-pki"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+adbwire-identity = { path = "../identity" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+ring = "0.17"
+rustix = { version = "1", features = ["fs", "process"] }
+thiserror.workspace = true
+rustls-pki-types = "1"
+zeroize = "1"
+
+[dev-dependencies]
+adbwire-transport = { path = "../transport" }
+tempfile = "3"

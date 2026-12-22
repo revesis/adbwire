@@ -9,6 +9,7 @@ dependencies = [
  "adbwire-bridge",
  "adbwire-config",
  "adbwire-identity",
+ "adbwire-pki",
  "adbwire-registry",
  "adbwire-server",
  "adbwire-transport",
@@ -93,6 +94,21 @@ dependencies = [
  "ring",
  "rustix",
  "rustls",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "adbwire-pki"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-identity",
+ "adbwire-transport",
+ "rcgen",
+ "ring",
+ "rustix",
+ "rustls-pki-types",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",

@@ -1,6 +1,7 @@
 use adbwire_bridge::{BridgeRuntime, BridgeStore};
 use adbwire_config::{self as config, Config};
 use adbwire_identity as identity;
+use adbwire_pki::{Pki, UsageKind};
 use adbwire_registry::{Enrollment, MemberKind, Registry};
 use adbwire_transport::Endpoint;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -70,6 +71,36 @@ enum Command {
     /// Manage the private relay membership registry (local files only).
     #[command(subcommand)]
     Registry(RegistryCommand),
+    /// Create a local development CA and issue member certificates.
+    #[command(subcommand)]
+    Pki(PkiCommand),
+    /// Write an Android device-agent JSON configuration using existing files.
+    DeviceConfig {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        membership_identity_dir: PathBuf,
+        #[arg(long)]
+        inner_identity_dir: PathBuf,
+        #[arg(long)]
+        membership_certificate: PathBuf,
+        #[arg(long)]
+        inner_certificate: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        relay_server_name: String,
+        #[arg(long)]
+        relay_pin: String,
+        #[arg(long)]
+        bridge_server_name: String,
+        #[arg(long)]
+        bridge_pin: String,
+    },
     /// Run a loopback bridge endpoint with explicit development certificates.
     Bridge {
         #[arg(long)]
@@ -97,6 +128,41 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
+}
+
+#[derive(Subcommand)]
+enum PkiCommand {
+    /// Generate a new owner-only development CA in DIR (ca.key and ca.der).
+    Init {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Issue a certificate for an existing identity key.
+    Issue {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        identity_dir: PathBuf,
+        #[arg(long)]
+        role: Role,
+        #[arg(long)]
+        usage: PkiUsage,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PkiUsage {
+    Client,
+    Server,
+    Both,
 }
 
 #[derive(Subcommand)]
@@ -344,6 +410,76 @@ fn parse_device(value: &str) -> Result<Enrollment, Failure> {
     let device = adbwire_registry::DeviceId::from_bytes(bytes)
         .map_err(|_| Failure("registry_args", "device id must not be all zero".into()))?;
     Ok(Enrollment::Device(device))
+}
+
+fn pki_error(error: adbwire_pki::Error) -> Failure {
+    Failure(error.code(), error.to_string())
+}
+
+fn validate_pin(value: &str, label: &str) -> Result<(), Failure> {
+    decode_hex(value, 4096)
+        .filter(|bytes| !bytes.is_empty())
+        .map(|_| ())
+        .ok_or_else(|| Failure("device_config", format!("{label} must be hex encoded")))
+}
+
+fn run_pki(command: PkiCommand) -> Result<(), Failure> {
+    match command {
+        PkiCommand::Init {
+            dir,
+            json: json_output,
+        } => {
+            let pki = Pki::init(&dir).map_err(pki_error)?;
+            let ca = dir.join("ca.der");
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"dir":dir.to_string_lossy(),"ca":ca.to_string_lossy(),
+                    "ca_bytes":pki.ca_der().as_ref().len()})
+                );
+            } else {
+                println!("Development CA created: {}", ca.display());
+                println!("CA key is stored in the owner-only directory; never commit or share it.");
+            }
+            Ok(())
+        }
+        PkiCommand::Issue {
+            dir,
+            identity_dir,
+            role,
+            usage,
+            name,
+            out,
+            json: json_output,
+        } => {
+            let pki = Pki::open(&dir).map_err(pki_error)?;
+            let identity_role = match role {
+                Role::Server => identity::Role::Server,
+                Role::Bridge => identity::Role::Bridge,
+            };
+            let usage = match usage {
+                PkiUsage::Client => UsageKind::Client,
+                PkiUsage::Server => UsageKind::Server,
+                PkiUsage::Both => UsageKind::Both,
+            };
+            let issued = pki
+                .issue(&identity_dir, identity_role, &name, usage)
+                .map_err(pki_error)?;
+            std::fs::write(&out, issued.certificate.as_ref())
+                .map_err(|error| Failure("io", error.to_string()))?;
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"certificate":out.to_string_lossy(),
+                    "spki":encode_hex(&issued.spki)})
+                );
+            } else {
+                println!("Certificate: {}", out.display());
+                println!("SPKI pin: {}", encode_hex(&issued.spki));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn run_registry(command: RegistryCommand) -> Result<(), Failure> {
@@ -663,6 +799,75 @@ fn run(cmd: Command) -> Result<(), Failure> {
             }
         },
         Command::Registry(command) => run_registry(command),
+        Command::Pki(command) => run_pki(command),
+        Command::DeviceConfig {
+            output,
+            relay,
+            device_id,
+            membership_identity_dir,
+            inner_identity_dir,
+            membership_certificate,
+            inner_certificate,
+            root,
+            relay_server_name,
+            relay_pin,
+            bridge_server_name,
+            bridge_pin,
+        } => {
+            let device_bytes = decode_hex(&device_id, 32)
+                .filter(|bytes| bytes.len() == 32)
+                .ok_or_else(|| {
+                    Failure(
+                        "device_config",
+                        "device id must be 64 hexadecimal characters".into(),
+                    )
+                })?;
+            let device_bytes: [u8; 32] = device_bytes.try_into().unwrap();
+            adbwire_registry::DeviceId::from_bytes(device_bytes)
+                .map_err(|_| Failure("device_config", "device id must not be all zero".into()))?;
+            validate_pin(&relay_pin, "relay pin")?;
+            validate_pin(&bridge_pin, "bridge pin")?;
+            if relay_server_name.is_empty()
+                || bridge_server_name.is_empty()
+                || relay_server_name.len() > 253
+                || bridge_server_name.len() > 253
+            {
+                return Err(Failure(
+                    "device_config",
+                    "server names must be 1 through 253 characters".into(),
+                ));
+            }
+            let Some((host, port)) = relay.rsplit_once(':') else {
+                return Err(Failure("device_config", "relay must be host:port".into()));
+            };
+            if host.is_empty()
+                || port.parse::<std::num::NonZeroU16>().is_err()
+                || relay.contains(char::is_whitespace)
+            {
+                return Err(Failure("device_config", "relay must be host:port".into()));
+            }
+            let document = json!({
+                "relay": relay,
+                "device_id": device_id,
+                "membership_identity_dir": membership_identity_dir.to_string_lossy(),
+                "inner_identity_dir": inner_identity_dir.to_string_lossy(),
+                "membership_certificate": membership_certificate.to_string_lossy(),
+                "inner_certificate": inner_certificate.to_string_lossy(),
+                "root": root.to_string_lossy(),
+                "relay_server_name": relay_server_name,
+                "relay_pin": relay_pin,
+                "bridge_server_name": bridge_server_name,
+                "bridge_pin": bridge_pin
+            });
+            let mut bytes = serde_json::to_vec_pretty(&document)
+                .map_err(|error| Failure("device_config", error.to_string()))?;
+            bytes.push(b'\n');
+            std::fs::write(&output, bytes).map_err(|error| Failure("io", error.to_string()))?;
+            std::fs::set_permissions(&output, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .map_err(|error| Failure("io", error.to_string()))?;
+            println!("Device configuration written: {}", output.display());
+            Ok(())
+        }
         Command::Bridge {
             config,
             data_dir,
@@ -804,6 +1009,8 @@ fn main() -> ExitCode {
             | Command::Registry(RegistryCommand::Invite { json: true, .. })
             | Command::Registry(RegistryCommand::List { json: true, .. })
             | Command::Registry(RegistryCommand::Revoke { json: true, .. })
+            | Command::Pki(PkiCommand::Init { json: true, .. })
+            | Command::Pki(PkiCommand::Issue { json: true, .. })
     );
     let server = matches!(cmd, Command::Server { .. });
     match run(cmd) {
