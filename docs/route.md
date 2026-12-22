@@ -4,6 +4,8 @@
 
 ## Request header
 
+Wire messages are fixed 42-byte headers. Kinds 1 and 2 are bridge/device route requests. Kind 3 is an authenticated device control registration containing only the nonzero device identifier and a zero stream field; `WireRequest` encodes and decodes all three. `Membership::admit_control` permits it only for the registered device pin.
+
 Each leg begins with a fixed 42-byte routing header:
 
 | Bytes | Field |

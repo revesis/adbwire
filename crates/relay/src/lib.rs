@@ -2,7 +2,7 @@
 //! No public listener, enrollment transport, certificate issuance or Android integration.
 use adbwire_registry::Registry;
 use adbwire_route::{
-    DeviceId, Error as RouteError, Membership, PeerKind, RouteLease, RouteRequest, Router, StreamId,
+    DeviceId, Error as RouteError, Membership, PeerKind, RouteLease, Router, StreamId, WireRequest,
 };
 use adbwire_transport::{AsyncChannel, Endpoint};
 use std::{
@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{mpsc, watch},
     time::MissedTickBehavior,
 };
 
@@ -51,10 +51,18 @@ struct ActiveRoute {
     shutdown: watch::Sender<bool>,
 }
 
+struct ControlEntry {
+    id: u64,
+    peer_spki: Vec<u8>,
+    sender: mpsc::Sender<StreamId>,
+}
+
 #[derive(Default)]
 struct State {
     pending: HashMap<RouteKey, PendingLeg>,
     active: HashMap<RouteKey, ActiveRoute>,
+    controls: HashMap<DeviceId, ControlEntry>,
+    next_control: u64,
 }
 
 pub struct Relay {
@@ -132,6 +140,11 @@ impl Relay {
                                 .iter()
                                 .any(|pin| pin.as_slice() == leg.peer_spki.as_slice())
                         });
+                        state.controls.retain(|_, control| {
+                            allowed
+                                .iter()
+                                .any(|pin| pin.as_slice() == control.peer_spki.as_slice())
+                        });
                         let revoked: Vec<RouteKey> = state
                             .active
                             .iter()
@@ -172,8 +185,65 @@ async fn handle_leg(
     let peer_pins = membership.peer_spkis();
     let mut channel = endpoint.accept_async_with_peers(stream, &peer_pins).await?;
     let peer_spki = channel.peer_spki().to_vec();
-    let request = RouteRequest::read_from_async(&mut channel).await?;
-    membership.admit(&peer_spki, request)?;
+    let message = WireRequest::read_from_async(&mut channel).await?;
+    let request = match message {
+        WireRequest::Control(device) => {
+            membership.admit_control(&peer_spki, device)?;
+            let (sender, mut receiver) = mpsc::channel(64);
+            let control_id = {
+                let mut state = state.lock().map_err(|_| Error::State)?;
+                if state.controls.contains_key(&device) {
+                    return Err(RouteError::Duplicate.into());
+                }
+                state.next_control = state.next_control.wrapping_add(1).max(1);
+                let id = state.next_control;
+                state.controls.insert(
+                    device,
+                    ControlEntry {
+                        id,
+                        peer_spki: peer_spki.clone(),
+                        sender,
+                    },
+                );
+                id
+            };
+            channel.write_all(&0u64.to_be_bytes()).await?;
+            channel.flush().await?;
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _guard = ControlGuard {
+                    state,
+                    device,
+                    id: control_id,
+                };
+                let mut channel = channel;
+                let mut ignored = [0u8; 1];
+                loop {
+                    tokio::select! {
+                        message = receiver.recv() => match message {
+                            Some(stream) => {
+                                if channel.write_all(&stream.get().to_be_bytes()).await.is_err() {
+                                    break;
+                                }
+                                if channel.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                        result = channel.read(&mut ignored) => match result {
+                            Ok(0) | Ok(_) | Err(_) => break,
+                        },
+                    }
+                }
+            });
+            return Ok(());
+        }
+        WireRequest::Route(request) => {
+            membership.admit(&peer_spki, request)?;
+            request
+        }
+    };
     let (reader, writer) = tokio::io::split(channel);
     let key = (request.device, request.stream);
     let existing = {
@@ -187,6 +257,12 @@ async fn handle_leg(
         } else {
             if state.pending.len() + state.active.len() >= max_routes {
                 return Err(RouteError::Limit.into());
+            }
+            if request.kind == PeerKind::Bridge
+                && let Some(control) = state.controls.get(&request.device)
+                && control.sender.try_send(request.stream).is_err()
+            {
+                return Err(RouteError::Unavailable.into());
             }
             state.pending.insert(
                 key,
@@ -265,6 +341,25 @@ impl Drop for ActiveGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
             state.active.remove(&self.key);
+        }
+    }
+}
+
+struct ControlGuard {
+    state: Arc<StdMutex<State>>,
+    device: DeviceId,
+    id: u64,
+}
+
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock()
+            && state
+                .controls
+                .get(&self.device)
+                .is_some_and(|entry| entry.id == self.id)
+        {
+            state.controls.remove(&self.device);
         }
     }
 }

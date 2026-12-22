@@ -1,0 +1,22 @@
+[package]
+name = "adbwire-device"
+version = "0.0.1-dev"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+adbwire-route = { path = "../route" }
+adbwire-transport = { path = "../transport" }
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+adbwire-bridge = { path = "../bridge" }
+adbwire-identity = { path = "../identity" }
+adbwire-registry = { path = "../registry" }
+adbwire-relay = { path = "../relay" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls-pki-types = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

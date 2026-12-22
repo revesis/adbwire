@@ -1,0 +1,280 @@
+use adbwire_bridge::{BridgeRuntime, BridgeStore};
+use adbwire_device::DeviceRuntime;
+use adbwire_identity::{self, Role};
+use adbwire_registry::{Enrollment, Registry};
+use adbwire_relay::Relay;
+use adbwire_route::DeviceId;
+use adbwire_transport::Endpoint;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
+    IsCa, KeyPair, PKCS_ED25519, PublicKeyData,
+};
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
+
+const NAME: &str = "relay.test";
+type Authority = CertifiedIssuer<'static, KeyPair>;
+
+fn authority() -> Authority {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Ephemeral test root");
+    CertifiedIssuer::self_signed(params, KeyPair::generate_for(&PKCS_ED25519).unwrap()).unwrap()
+}
+
+fn params(role: Role, serial: u64) -> CertificateParams {
+    let (name, usage) = match role {
+        Role::Server => (NAME, Usage::ServerAuth),
+        Role::Bridge => ("bridge.test", Usage::ClientAuth),
+    };
+    let mut params = CertificateParams::new(vec![name.into()]).unwrap();
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.extended_key_usages = vec![usage];
+    params.serial_number = Some((serial * 2 + u64::from(matches!(role, Role::Bridge))).into());
+    params
+}
+
+struct Node {
+    _dir: tempfile::TempDir,
+    key_dir: std::path::PathBuf,
+    role: Role,
+    key: KeyPair,
+    cert: CertificateDer<'static>,
+}
+
+impl Node {
+    fn new(ca: &Authority, role: Role) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key_dir = dir.path().join("keys");
+        adbwire_identity::init(&key_dir, role).unwrap();
+        let der = adbwire_identity::load_pkcs8(&key_dir, role).unwrap();
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(der.as_slice()),
+            &PKCS_ED25519,
+        )
+        .unwrap();
+        let cert = params(role, 1).signed_by(&key, ca).unwrap().der().clone();
+        Self {
+            _dir: dir,
+            key_dir,
+            role,
+            key,
+            cert,
+        }
+    }
+
+    fn spki(&self) -> Vec<u8> {
+        self.key.subject_public_key_info()
+    }
+
+    fn endpoint(&self, roots: Vec<CertificateDer<'static>>, expected: &[u8]) -> Endpoint {
+        self.endpoint_with_peers(roots, vec![expected.to_vec()])
+    }
+
+    fn endpoint_with_peers(
+        &self,
+        roots: Vec<CertificateDer<'static>>,
+        expected: Vec<Vec<u8>>,
+    ) -> Endpoint {
+        Endpoint::new_with_peers(
+            self.role,
+            &self.key_dir,
+            vec![self.cert.clone()],
+            roots,
+            NAME,
+            expected,
+        )
+        .unwrap()
+    }
+}
+
+struct Fixture {
+    base: tempfile::TempDir,
+    ca: Authority,
+    relay_member: Node,
+    bridge_member: Node,
+    device_member: Node,
+    device_inner: Node,
+    device_id: DeviceId,
+    registry: Arc<StdMutex<Registry>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let ca = authority();
+        let relay_member = Node::new(&ca, Role::Server);
+        let bridge_member = Node::new(&ca, Role::Bridge);
+        let device_member = Node::new(&ca, Role::Bridge);
+        let device_inner = Node::new(&ca, Role::Server);
+        let device_id = DeviceId::from_bytes([5; 32]).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(&base.path().join("registry")).unwrap();
+        let bridge_token = registry.create_invite(Enrollment::Bridge, 100, 60).unwrap();
+        registry
+            .redeem(&bridge_token, &bridge_member.spki(), 101)
+            .unwrap();
+        let device_token = registry
+            .create_invite(Enrollment::Device(device_id), 100, 60)
+            .unwrap();
+        registry
+            .redeem(&device_token, &device_member.spki(), 101)
+            .unwrap();
+        Self {
+            base,
+            ca,
+            relay_member,
+            bridge_member,
+            device_member,
+            device_inner,
+            device_id,
+            registry: Arc::new(StdMutex::new(registry)),
+        }
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn payload(length: usize, marker: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; length];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = ((index * 29 + 7) % 251) as u8;
+    }
+    bytes[100..100 + marker.len()].copy_from_slice(marker);
+    bytes
+}
+
+#[tokio::test]
+async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
+    let fixture = Fixture::new();
+    let pins = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .membership()
+        .unwrap()
+        .peer_spkis();
+    let relay_endpoint = fixture
+        .relay_member
+        .endpoint_with_peers(vec![fixture.ca.der().clone()], pins);
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        relay_endpoint,
+        fixture.registry.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await
+    .unwrap();
+    let relay_address = relay.local_addr().unwrap();
+    let relay_task = tokio::spawn(relay.serve());
+
+    let adb_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let adb_address = adb_listener.local_addr().unwrap();
+    let adb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = adb_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if stream.write_all(&buffer[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut store = BridgeStore::open(&fixture.base.path().join("bridge")).unwrap();
+    let mapped = store
+        .endpoint(
+            fixture.device_id,
+            "phone",
+            None,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            free_port(),
+        )
+        .unwrap();
+    let loopback_address = mapped.local_addr().unwrap();
+    let bridge_outer = fixture
+        .bridge_member
+        .endpoint(vec![fixture.ca.der().clone()], &fixture.relay_member.spki());
+    let bridge_inner = fixture
+        .bridge_member
+        .endpoint(vec![fixture.ca.der().clone()], &fixture.device_inner.spki());
+    let bridge_runtime =
+        BridgeRuntime::from_endpoint(mapped, relay_address, bridge_outer, bridge_inner)
+            .with_handshake_timeout(Duration::from_secs(5));
+    let bridge_task = tokio::spawn(bridge_runtime.serve());
+
+    let device_membership = fixture
+        .device_member
+        .endpoint(vec![fixture.ca.der().clone()], &fixture.relay_member.spki());
+    let device_inner = fixture.device_inner.endpoint(
+        vec![fixture.ca.der().clone()],
+        &fixture.bridge_member.spki(),
+    );
+    let device_runtime = DeviceRuntime::new(
+        relay_address,
+        fixture.device_id,
+        device_membership,
+        device_inner,
+        adb_address,
+    )
+    .with_handshake_timeout(Duration::from_secs(5));
+    let (ready_sender, ready_receiver) = oneshot::channel();
+    let device_task = tokio::spawn(device_runtime.run_with_ready(Some(ready_sender)));
+    timeout(Duration::from_secs(5), ready_receiver)
+        .await
+        .expect("device control registration timed out")
+        .unwrap();
+
+    let marker = b"adbwire-device-runtime-marker";
+    for length in [8_000usize, 5_000] {
+        let payload = payload(length, marker);
+        let exchange = async {
+            let mut local = TcpStream::connect(loopback_address).await.unwrap();
+            local.write_all(&payload).await.unwrap();
+            local.flush().await.unwrap();
+            let mut received = vec![0u8; payload.len()];
+            local.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+        };
+        timeout(Duration::from_secs(5), exchange)
+            .await
+            .expect("end-to-end local exchange timed out");
+    }
+
+    device_task.abort();
+    let _ = device_task.await;
+    bridge_task.abort();
+    let _ = bridge_task.await;
+    relay_task.abort();
+    let _ = relay_task.await;
+    adb_task.abort();
+    let _ = adb_task.await;
+}

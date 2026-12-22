@@ -27,6 +27,7 @@ stock adb -> loopback bridge                   phone agent -> local adbd
 | Route | [Bounded local stream pairing, opaque forwarding and member admission](route.md) | Network runtime integration |
 | Registry | [Persistent member records, one-time invitations, revocation allowlists, local CLI and private admin socket operations](registry.md) | Enrollment transport or certificate issuance |
 | Bridge | [Persistent port mappings, loopback listener and outbound authenticated relay forwarding](bridge.md) | Bridge CLI/config runtime, stock ADB integration or Android device |
+| Device | [Outbound control/data runtime, end-to-end TLS and local ADB byte forwarding](device.md) | Android JNI adapter, endpoint revalidation, pairing or Android lifecycle |
 | Relay ingress | [Loopback registry-backed member authentication, admission, revocation and opaque forwarding](relay.md), started by `adbwire server` | Public listener, enrollment transport, production certificates or Android runtime |
 | Protocol | [Pure Rust control checks and exclusive gate](protocol.md), [on-device approval rehearsal](android.md#physical-rehearsal-regression-api-30-arm64) | Network codec, durable trust or live session enforcement |
 | Android | [Discovery and one local TCP connect on API 30](android.md) | Authenticated ADB session, pairing, long-lived forwarding or session enforcement |

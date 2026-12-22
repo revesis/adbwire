@@ -12,11 +12,15 @@
 
 The relay reads only membership certificates, route headers and opaque bytes. It does not parse ADB or inspect forwarded payload. The host test establishes a second independent TLS 1.3 session between bridge and device over the forwarded payload stream.
 
+A registered device may hold one authenticated control connection. The relay acknowledges it with an 8-byte zero word, sends each bridge stream identifier as 8 big-endian bytes, and rejects duplicate control connections. Bridge route requests notify the matching control subscriber when present. Revocation removes the control entry and closes pending and active routes.
+
 While serving, the relay polls the registry revision. When it changes, pending legs and active routes whose member pin is no longer allowed are closed, and later connections authenticate against the new allowlist. Propagation is polled rather than an instantaneous lockstep barrier; a connection already in its handshake can briefly complete before the next poll removes it.
 
 ## Host test evidence
 
 Run `cargo test --locked -p adbwire-relay`. The test binds `127.0.0.1:0` only. It uses test certificates, establishes two membership connections, submits matching bridge and device route requests, then completes an end-to-end mutual TLS 1.3 handshake over the relay and exchanges 32,000 bytes and a 16,000-byte reply. It verifies the matched peer pins at both outer and inner layers.
+
+The device runtime test drives a full local stack: local TCP client, bridge loopback listener, relay control notification and data pairing, device agent, inner TLS 1.3 and a local TCP adbd stand-in.
 
 The second test keeps an inner route open, revokes the device member, observes route closure through the inner TLS channel, revokes the bridge member and observes rejection of a new member handshake.
 

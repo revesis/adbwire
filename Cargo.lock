@@ -59,6 +59,23 @@ name = "adbwire-core"
 version = "0.0.1-dev"
 
 [[package]]
+name = "adbwire-device"
+version = "0.0.1-dev"
+dependencies = [
+ "adbwire-bridge",
+ "adbwire-identity",
+ "adbwire-registry",
+ "adbwire-relay",
+ "adbwire-route",
+ "adbwire-transport",
+ "rcgen",
+ "rustls-pki-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "adbwire-identity"
 version = "0.0.1-dev"
 dependencies = [

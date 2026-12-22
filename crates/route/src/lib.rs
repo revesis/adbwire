@@ -38,6 +38,8 @@ pub enum Error {
     NotMember,
     #[error("relay member is not allowed to make this route request")]
     Forbidden,
+    #[error("device control channel is unavailable")]
+    Unavailable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -155,6 +157,62 @@ impl RouteRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WireRequest {
+    Route(RouteRequest),
+    Control(DeviceId),
+}
+
+const CONTROL_KIND: u8 = 3;
+
+impl WireRequest {
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        match self {
+            Self::Route(request) => request.write_to(writer),
+            Self::Control(device) => {
+                let mut bytes = [0u8; HEADER_LEN];
+                bytes[0] = VERSION;
+                bytes[1] = CONTROL_KIND;
+                bytes[2..34].copy_from_slice(device.as_bytes());
+                writer.write_all(&bytes)
+            }
+        }
+    }
+
+    pub async fn write_to_async<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(HEADER_LEN);
+        self.write_to(&mut bytes)?;
+        writer.write_all(&bytes).await
+    }
+
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self, Error> {
+        let mut bytes = [0u8; HEADER_LEN];
+        reader.read_exact(&mut bytes)?;
+        Self::decode(bytes)
+    }
+
+    pub async fn read_from_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self, Error> {
+        let mut bytes = [0u8; HEADER_LEN];
+        reader.read_exact(&mut bytes).await?;
+        Self::decode(bytes)
+    }
+
+    fn decode(bytes: [u8; HEADER_LEN]) -> Result<Self, Error> {
+        if bytes[0] != VERSION {
+            return Err(Error::Version);
+        }
+        if bytes[1] == CONTROL_KIND {
+            if bytes[34..42].iter().any(|byte| *byte != 0) {
+                return Err(Error::InvalidRequest);
+            }
+            let mut device = [0u8; 32];
+            device.copy_from_slice(&bytes[2..34]);
+            return Ok(Self::Control(DeviceId::from_bytes(device)?));
+        }
+        Ok(Self::Route(RouteRequest::decode(bytes)?))
+    }
+}
+
 pub trait WriteHalf: Write + Send {
     fn shutdown_write(&mut self) -> io::Result<()>;
 }
@@ -232,6 +290,18 @@ impl Membership {
 
     pub fn peer_spkis(&self) -> Vec<Vec<u8>> {
         self.entries.iter().map(|(pin, _)| pin.clone()).collect()
+    }
+
+    pub fn admit_control(&self, peer_spki: &[u8], device: DeviceId) -> Result<(), Error> {
+        let (_, kind) = self
+            .entries
+            .iter()
+            .find(|(pin, _)| pin.as_slice() == peer_spki)
+            .ok_or(Error::NotMember)?;
+        match kind {
+            MemberKind::Device(id) if *id == device => Ok(()),
+            _ => Err(Error::Forbidden),
+        }
     }
 
     /// Check a route request against the authenticated member identity. The
