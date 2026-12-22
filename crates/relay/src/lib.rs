@@ -41,6 +41,7 @@ pub enum Error {
 struct PendingLeg {
     kind: PeerKind,
     peer_spki: Vec<u8>,
+    created: std::time::Instant,
     reader: ReadHalf<AsyncChannel<TcpStream>>,
     writer: WriteHalf<AsyncChannel<TcpStream>>,
 }
@@ -147,6 +148,11 @@ impl Relay {
                     });
                 }
                 _ = ticker.tick() => {
+                    {
+                        let mut state = state.lock().map_err(|_| Error::State)?;
+                        let cutoff = std::time::Instant::now() - Duration::from_secs(60);
+                        state.pending.retain(|_, leg| leg.created > cutoff);
+                    }
                     let (revision, membership) = {
                         let registry = registry.lock().map_err(|_| Error::State)?;
                         (registry.revision()?, registry.membership()?)
@@ -225,6 +231,14 @@ async fn handle_leg(
                         sender,
                     },
                 );
+                for ((pending_device, stream), leg) in &state.pending {
+                    if *pending_device == device
+                        && leg.kind == PeerKind::Bridge
+                        && let Some(control) = state.controls.get(&device)
+                    {
+                        let _ = control.sender.try_send((*stream, leg.peer_spki.clone()));
+                    }
+                }
                 id
             };
             channel.write_all(&[0u8; 10]).await?;
@@ -300,6 +314,7 @@ async fn handle_leg(
                 PendingLeg {
                     kind: request.kind,
                     peer_spki,
+                    created: std::time::Instant::now(),
                     reader,
                     writer,
                 },
