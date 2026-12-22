@@ -296,6 +296,7 @@ pub struct RelayOptions {
     pub certificate: PathBuf,
     pub root: PathBuf,
     pub server_name: String,
+    pub allow_public: bool,
 }
 
 fn read_der(path: &Path) -> io::Result<Vec<u8>> {
@@ -359,13 +360,18 @@ pub fn serve(
                 Vec::new(),
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
-            let relay = Relay::bind(
-                options.bind,
-                endpoint,
-                Arc::clone(&registry),
-                NonZeroUsize::new(usize::from(server.max_sessions.get())).unwrap(),
-            )
-            .await
+            let max_routes = NonZeroUsize::new(usize::from(server.max_sessions.get())).unwrap();
+            let relay = if options.allow_public {
+                Relay::bind_public(
+                    options.bind,
+                    endpoint,
+                    Arc::clone(&registry),
+                    max_routes,
+                )
+                .await
+            } else {
+                Relay::bind(options.bind, endpoint, Arc::clone(&registry), max_routes).await
+            }
             .map_err(|error| io::Error::other(error.to_string()))?;
             let address = relay.local_addr()?.to_string();
             let task = tokio::spawn(relay.serve());

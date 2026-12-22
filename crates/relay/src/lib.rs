@@ -82,6 +82,26 @@ impl Relay {
         max_routes: NonZeroUsize,
     ) -> Result<Self, Error> {
         ensure_loopback(bind)?;
+        Self::bind_inner(bind, endpoint, registry, max_routes).await
+    }
+
+    /// Explicit opt-in for a manually configured reachable/relay address.
+    /// Callers must supply their own listener/firewall exposure decision.
+    pub async fn bind_public(
+        bind: SocketAddr,
+        endpoint: Endpoint,
+        registry: Arc<StdMutex<Registry>>,
+        max_routes: NonZeroUsize,
+    ) -> Result<Self, Error> {
+        Self::bind_inner(bind, endpoint, registry, max_routes).await
+    }
+
+    async fn bind_inner(
+        bind: SocketAddr,
+        endpoint: Endpoint,
+        registry: Arc<StdMutex<Registry>>,
+        max_routes: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind(bind).await?;
         Ok(Self {
             listener,

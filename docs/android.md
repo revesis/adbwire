@@ -23,6 +23,12 @@ After tapping Settings → Device agent → Start, `DeviceAgentService` ran as a
 
 This proves the Android app/JNI/service, NSD local adbd connector, local development certificates, relay/bridge/device forwarding and stock ADB round trip on this one device with local test transport. It does not verify public-network VPS relay, cellular-only operation, other vendors/versions, production enrollment or long-duration service survival.
 
+## Simulated VPS relay test (LAN, API 30)
+
+The static x86_64 Linux binary was deployed temporarily to `192.0.2.10` and started with `--relay-bind 0.0.0.0:17443 --relay-allow-public` and development certificates. The host bridge connected to `192.0.2.10:17443`; the Android device-agent config used the same relay address (no `adb reverse`). The VPS listener showed separate established connections from the Android device (`192.0.2.21`) and the Linux bridge host (`192.0.2.22`).
+
+Stock `adb connect 127.0.0.1:15666` then reported the phone as `device`, and `adb -s 127.0.0.1:15666 shell` returned `vps-transport-ok`, `test phone` and SDK `30`. Revoking the bridge member through the VPS admin socket made the transport report `device offline`. The temporary VPS directory/process, host bridge, phone test config, and revoked transport were removed afterward; direct wireless ADB remained `device`. This simulates a VPS on the LAN, not Internet DNS/firewall traversal, NAT, IPv6, QUIC or cellular-only operation.
+
 ## Device agent service and UI entry
 
 `DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust.

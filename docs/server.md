@@ -35,7 +35,7 @@ target/debug/adbwire server --config FILE \
   --relay-server-name relay.test
 ~~~
 
-The bind address must be loopback. The identity directory uses the checked `server.key` file; the certificate chain and trust root are caller-supplied DER files of at most 64 KiB. They are development inputs and not a production certificate-issuance or enrollment flow. The relay uses the same registry and `max_sessions` route limit as the service, and the admin socket exposes the bound relay address. Without the options the relay remains inactive.
+The bind address must be loopback unless `--relay-allow-public` is supplied explicitly. Without that opt-in a non-loopback address is rejected at startup. The identity directory uses the checked `server.key` file; the certificate chain and trust root are caller-supplied DER files of at most 64 KiB. They are development inputs and not a production certificate-issuance or enrollment flow. The relay uses the same registry and `max_sessions` route limit as the service, and the admin socket exposes the bound relay address. Without the options the relay remains inactive.
 
 ## Health and storage
 

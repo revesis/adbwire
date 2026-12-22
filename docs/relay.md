@@ -1,6 +1,6 @@
 # Loopback relay ingress
 
-`adbwire-relay` connects the authenticated transport, route admission and opaque forwarding into a host-testable relay skeleton. It binds a TCP listener only when the supplied address is loopback. `adbwire server` can start it in-process with explicit loopback, identity, certificate, trust-root and server-name options; those certificate inputs are caller-supplied development material. It has no public listener, enrollment transport, certificate issuance or Android integration.
+`adbwire-relay` connects the authenticated transport, route admission and opaque forwarding into a host-testable relay skeleton. `Relay::bind` accepts only loopback addresses. `Relay::bind_public` (enabled by `adbwire server --relay-allow-public`) is the explicit opt-in for a manually exposed/VPS listener. `adbwire server` can start it in-process with explicit loopback, identity, certificate, trust-root and server-name options; those certificate inputs are caller-supplied development material. It has no public listener, enrollment transport, certificate issuance or Android integration.
 
 ## Ingress flow
 

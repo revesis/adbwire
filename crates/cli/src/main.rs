@@ -64,6 +64,9 @@ enum Command {
         /// Expected TLS server name for the relay membership endpoint.
         #[arg(long)]
         relay_server_name: Option<String>,
+        /// Explicit opt-in for a non-loopback relay bind address.
+        #[arg(long)]
+        relay_allow_public: bool,
     },
     /// Query a local management service.
     #[command(subcommand)]
@@ -644,6 +647,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             relay_cert,
             relay_ca,
             relay_server_name,
+            relay_allow_public,
         } => {
             let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
             let cfg = validate(file, Some(Role::Server))?;
@@ -657,7 +661,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 relay_ca,
                 relay_server_name,
             ) {
-                (None, None, None, None, None) => None,
+                (None, None, None, None, None) if !relay_allow_public => None,
                 (
                     Some(bind),
                     Some(identity_dir),
@@ -670,6 +674,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
                     certificate,
                     root,
                     server_name,
+                    allow_public: relay_allow_public,
                 }),
                 _ => {
                     return Err(Failure(
