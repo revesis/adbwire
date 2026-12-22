@@ -13,6 +13,8 @@ adbwire device-config --output FILE --relay HOST:PORT --device-id HEX64 \
   --bridge-server-name NAME --bridge-pin HEX
 ~~~
 
+`adbwire server --pki-dir DIR` enables admin-socket certificate issuance. `adbwire device-enroll --runtime-dir DIR --output DIR --device-id HEX64 --relay HOST:PORT --relay-server-name NAME --relay-pin HEX --device-server-name NAME --bridge-pin HEX` creates two device identity keys, requests an invitation over the private admin socket, submits CSRs for membership/client and inner/server certificates, writes both certificates plus CA DER and `device-agent.json` into one output directory, and registers the device member atomically through the admin request. It still requires pushing the output to app-private storage in this development build.
+
 `pki init` writes `ca.key` and `ca.der` into an owner-only 0700 directory as 0600 files and refuses overwrites. `pki issue` loads the identity key with existing checks, prints the complete DER SPKI pin (hex) and writes the signed certificate. `device-config` writes the Android development JSON with mode 0600; it does not copy files or perform enrollment. The CA key is unencrypted local development material and must not be committed or shared.
 
 Run `cargo test --locked -p adbwire-pki`. The host test creates a CA, reopens it, issues client and server certificates, and completes a real mutual TLS 1.3 handshake through `adbwire-transport`. CLI tests verify issuance and device-config output.

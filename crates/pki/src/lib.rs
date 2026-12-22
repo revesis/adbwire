@@ -2,15 +2,15 @@
 //! Not a production PKI, enrollment protocol or Android provisioning flow.
 use adbwire_identity::Role;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
-    IsCa, KeyPair, PKCS_ED25519, PublicKeyData,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, CertifiedIssuer, DnType,
+    ExtendedKeyUsagePurpose as Usage, IsCa, KeyPair, PKCS_ED25519, PublicKeyData, SanType,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rustix::{
     fs::{self, Mode, OFlags},
     process::geteuid,
 };
-use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{CertificateDer, CertificateSigningRequestDer, PrivatePkcs8KeyDer};
 use std::{
     fs::{DirBuilder, File},
     io::{Read, Write},
@@ -125,6 +125,42 @@ fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+fn certificate_params(name: &str, usage: UsageKind) -> Result<CertificateParams, Error> {
+    let mut params = CertificateParams::new(vec![name.to_string()]).map_err(|_| Error::Issue)?;
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2120, 1, 1);
+    params.extended_key_usages = match usage {
+        UsageKind::Client => vec![Usage::ClientAuth],
+        UsageKind::Server => vec![Usage::ServerAuth],
+        UsageKind::Both => vec![Usage::ClientAuth, Usage::ServerAuth],
+    };
+    let mut serial_bytes = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut serial_bytes)
+        .map_err(|_| Error::Issue)?;
+    params.serial_number = Some(u64::from_be_bytes(serial_bytes).max(2).into());
+    Ok(params)
+}
+
+pub fn make_request(
+    identity_dir: &Path,
+    role: Role,
+    name: &str,
+    usage: UsageKind,
+) -> Result<Vec<u8>, Error> {
+    let der = adbwire_identity::load_pkcs8(identity_dir, role).map_err(|_| Error::Invalid)?;
+    let key = KeyPair::from_pkcs8_der_and_sign_algo(
+        &PrivatePkcs8KeyDer::from(der.as_slice()),
+        &PKCS_ED25519,
+    )
+    .map_err(|_| Error::Invalid)?;
+    let mut params = certificate_params(name, usage)?;
+    params.serial_number = None;
+    let request = params.serialize_request(&key).map_err(|_| Error::Issue)?;
+    Ok(request.der().as_ref().to_vec())
+}
+
 impl Pki {
     pub fn init(dir: &Path) -> Result<Self, Error> {
         private_dir(dir)?;
@@ -178,23 +214,37 @@ impl Pki {
         )
         .map_err(|_| Error::Invalid)?;
         let spki = key.subject_public_key_info();
-        let mut params =
-            CertificateParams::new(vec![name.to_string()]).map_err(|_| Error::Issue)?;
-        params.distinguished_name.push(DnType::CommonName, name);
-        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-        params.not_after = rcgen::date_time_ymd(2120, 1, 1);
-        params.extended_key_usages = match usage {
-            UsageKind::Client => vec![Usage::ClientAuth],
-            UsageKind::Server => vec![Usage::ServerAuth],
-            UsageKind::Both => vec![Usage::ClientAuth, Usage::ServerAuth],
-        };
-        let mut serial_bytes = [0u8; 8];
-        SystemRandom::new()
-            .fill(&mut serial_bytes)
-            .map_err(|_| Error::Issue)?;
-        params.serial_number = Some(u64::from_be_bytes(serial_bytes).max(2).into());
+        let params = certificate_params(name, usage)?;
         let certificate = params
             .signed_by(&key, &self.issuer)
+            .map_err(|_| Error::Issue)?
+            .der()
+            .clone();
+        Ok(Issued { certificate, spki })
+    }
+
+    pub fn issue_request(
+        &self,
+        request: &[u8],
+        name: &str,
+        usage: UsageKind,
+    ) -> Result<Issued, Error> {
+        if request.is_empty() || request.len() > 16 * 1024 {
+            return Err(Error::Issue);
+        }
+        let csr_der = CertificateSigningRequestDer::from(request.to_vec());
+        let mut csr =
+            CertificateSigningRequestParams::from_der(&csr_der).map_err(|_| Error::Issue)?;
+        let spki = csr.public_key.subject_public_key_info();
+        let mut params = certificate_params(name, usage)?;
+        params.is_ca = IsCa::NoCa;
+        params.subject_alt_names = vec![SanType::DnsName(
+            name.to_string().try_into().map_err(|_| Error::Issue)?,
+        )];
+        params.key_usages.clear();
+        csr.params = params;
+        let certificate = csr
+            .signed_by(&self.issuer)
             .map_err(|_| Error::Issue)?
             .der()
             .clone();

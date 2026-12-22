@@ -11,6 +11,7 @@ use std::{
     fs::File,
     io::{self, Read},
     net::{SocketAddr, ToSocketAddrs},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
@@ -67,6 +68,9 @@ enum Command {
         /// Explicit opt-in for a non-loopback relay bind address.
         #[arg(long)]
         relay_allow_public: bool,
+        /// Existing development PKI directory for admin enrollment.
+        #[arg(long)]
+        pki_dir: Option<PathBuf>,
     },
     /// Query a local management service.
     #[command(subcommand)]
@@ -77,6 +81,29 @@ enum Command {
     /// Create a local development CA and issue member certificates.
     #[command(subcommand)]
     Pki(PkiCommand),
+    /// Create device keys, redeem an admin invitation and write Android files.
+    DeviceEnroll {
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        relay_server_name: String,
+        #[arg(long)]
+        relay_pin: String,
+        #[arg(long)]
+        device_server_name: String,
+        #[arg(long)]
+        bridge_pin: String,
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Write an Android device-agent JSON configuration using existing files.
     DeviceConfig {
         #[arg(long)]
@@ -648,6 +675,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             relay_ca,
             relay_server_name,
             relay_allow_public,
+            pki_dir,
         } => {
             let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
             let cfg = validate(file, Some(Role::Server))?;
@@ -689,6 +717,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 &runtime_path(runtime_dir)?,
                 &data_dir,
                 relay,
+                pki_dir,
             )
             .map_err(|e| Failure("server", e.to_string()))
         }
@@ -805,6 +834,146 @@ fn run(cmd: Command) -> Result<(), Failure> {
         },
         Command::Registry(command) => run_registry(command),
         Command::Pki(command) => run_pki(command),
+        Command::DeviceEnroll {
+            runtime_dir,
+            output,
+            device_id,
+            relay,
+            relay_server_name,
+            relay_pin,
+            device_server_name,
+            bridge_pin,
+            ttl,
+            json: json_output,
+        } => {
+            let device_bytes = decode_hex(&device_id, 32)
+                .filter(|bytes| bytes.len() == 32)
+                .ok_or_else(|| {
+                    Failure(
+                        "device_enroll",
+                        "device id must be 64 hexadecimal characters".into(),
+                    )
+                })?;
+            let device_bytes: [u8; 32] = device_bytes.try_into().unwrap();
+            adbwire_registry::DeviceId::from_bytes(device_bytes)
+                .map_err(|_| Failure("device_enroll", "device id must not be all zero".into()))?;
+            validate_pin(&relay_pin, "relay pin")?;
+            validate_pin(&bridge_pin, "bridge pin")?;
+            if relay_server_name.is_empty()
+                || device_server_name.is_empty()
+                || relay_server_name.len() > 253
+                || device_server_name.len() > 253
+            {
+                return Err(Failure(
+                    "device_enroll",
+                    "server names must be 1 through 253 characters".into(),
+                ));
+            }
+            let Some((host, port)) = relay.rsplit_once(':') else {
+                return Err(Failure("device_enroll", "relay must be host:port".into()));
+            };
+            if host.is_empty()
+                || port.parse::<std::num::NonZeroU16>().is_err()
+                || relay.contains(char::is_whitespace)
+            {
+                return Err(Failure("device_enroll", "relay must be host:port".into()));
+            }
+            if output.exists() {
+                return Err(Failure(
+                    "device_enroll",
+                    "output directory already exists".into(),
+                ));
+            }
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&output)
+                .map_err(|error| Failure("io", error.to_string()))?;
+            let membership_dir = output.join("membership");
+            let inner_dir = output.join("inner");
+            identity::init(&membership_dir, identity::Role::Bridge)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            identity::init(&inner_dir, identity::Role::Server)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let membership_csr = adbwire_pki::make_request(
+                &membership_dir,
+                identity::Role::Bridge,
+                &device_server_name,
+                UsageKind::Client,
+            )
+            .map_err(pki_error)?;
+            let inner_csr = adbwire_pki::make_request(
+                &inner_dir,
+                identity::Role::Server,
+                &device_server_name,
+                UsageKind::Server,
+            )
+            .map_err(pki_error)?;
+            let invite = admin_call(
+                runtime_dir.clone(),
+                json!({"op":"registry_invite","role":"device","device_id":device_id,"ttl":ttl}),
+            )?;
+            let token = invite["token"].as_str().unwrap_or_default().to_string();
+            let enrolled = admin_call(
+                runtime_dir,
+                json!({
+                    "op":"registry_enroll",
+                    "token":token,
+                    "device_id":device_id,
+                    "device_name":device_server_name,
+                    "membership_csr":encode_hex(&membership_csr),
+                    "inner_csr":encode_hex(&inner_csr)
+                }),
+            )?;
+            let write_hex = |field: &str, path: &std::path::Path| -> Result<(), Failure> {
+                let bytes = decode_hex(enrolled[field].as_str().unwrap_or_default(), 64 * 1024)
+                    .ok_or_else(|| Failure("device_enroll", format!("invalid {field} response")))?;
+                std::fs::write(path, bytes).map_err(|error| Failure("io", error.to_string()))?;
+                std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                    .map_err(|error| Failure("io", error.to_string()))
+            };
+            write_hex("membership_certificate", &output.join("membership.der"))?;
+            write_hex("inner_certificate", &output.join("inner.der"))?;
+            write_hex("ca_certificate", &output.join("ca.der"))?;
+            let base = "/data/user/0/dev.adbwire.adbwire/files/agent";
+            let document = json!({
+                "relay": relay,
+                "device_id": device_id,
+                "membership_identity_dir": format!("{base}/membership"),
+                "inner_identity_dir": format!("{base}/inner"),
+                "membership_certificate": format!("{base}/membership.der"),
+                "inner_certificate": format!("{base}/inner.der"),
+                "root": format!("{base}/ca.der"),
+                "relay_server_name": relay_server_name,
+                "relay_pin": relay_pin,
+                "bridge_server_name": device_server_name,
+                "bridge_pin": bridge_pin
+            });
+            let mut bytes = serde_json::to_vec_pretty(&document)
+                .map_err(|error| Failure("device_enroll", error.to_string()))?;
+            bytes.push(b'\n');
+            let config_path = output.join("device-agent.json");
+            std::fs::write(&config_path, bytes)
+                .map_err(|error| Failure("io", error.to_string()))?;
+            std::fs::set_permissions(
+                &config_path,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
+            .map_err(|error| Failure("io", error.to_string()))?;
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"output":output.to_string_lossy(),
+                    "membership_spki":enrolled["membership_spki"],
+                    "inner_spki":enrolled["inner_spki"]})
+                );
+            } else {
+                println!("Device bundle written: {}", output.display());
+                println!(
+                    "Push output contents into the app files directory (agent/* and device-agent.json)."
+                );
+            }
+            Ok(())
+        }
         Command::DeviceConfig {
             output,
             relay,
@@ -1016,6 +1185,7 @@ fn main() -> ExitCode {
             | Command::Registry(RegistryCommand::Revoke { json: true, .. })
             | Command::Pki(PkiCommand::Init { json: true, .. })
             | Command::Pki(PkiCommand::Issue { json: true, .. })
+            | Command::DeviceEnroll { json: true, .. }
     );
     let server = matches!(cmd, Command::Server { .. });
     match run(cmd) {

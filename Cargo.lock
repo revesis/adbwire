@@ -168,6 +168,7 @@ version = "0.0.1-dev"
 dependencies = [
  "adbwire-config",
  "adbwire-identity",
+ "adbwire-pki",
  "adbwire-registry",
  "adbwire-relay",
  "adbwire-transport",

@@ -33,6 +33,8 @@ Stock `adb connect 127.0.0.1:15666` then reported the phone as `device`, and `ad
 
 `DeviceAgentService` is a non-exported `connectedDevice` foreground service with a visible notification and Stop action. It starts `DeviceAgent` only when the private app file `device-agent.json` exists and notification permission is enabled. `LocalDebuggingConnector` performs a fresh `_adb-tls-connect._tcp.` discovery for every stream, revalidates the resolved address as local, connects with no proxy and transfers the connected socket fd to Rust.
 
+`adbwire device-enroll` now generates the complete development device bundle (keys, certificates, CA and `device-agent.json`) through the private admin socket so manual certificate/SQLite assembly is no longer needed; the output still has to be copied into the app private directory in this development build.
+
 The Settings screen now exposes Device agent status and Start/Stop. Without a valid development configuration the start reports that configuration is unavailable. This is only a development entry: no enrollment, host approval or paired-host UI exists yet, and no physical-device service test has been performed.
 
 ## Device agent JNI adapter

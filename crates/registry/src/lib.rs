@@ -285,6 +285,40 @@ impl Registry {
         })
     }
 
+    pub fn invite_role(
+        &self,
+        token: &EnrollmentToken,
+        now_unix_secs: u64,
+    ) -> Result<Enrollment, Error> {
+        let now = i64::try_from(now_unix_secs).map_err(|_| Error::Time)?;
+        let token_hash = digest(&SHA256, token.as_bytes());
+        let row: Option<(String, Option<Vec<u8>>, i64)> = self
+            .db
+            .query_row(
+                "SELECT kind, device_id, expires_at FROM invites WHERE token_hash = ?1",
+                params![token_hash.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        let Some((kind, device_id, expires_at)) = row else {
+            return Err(Error::InviteNotFound);
+        };
+        if now >= expires_at {
+            return Err(Error::InviteExpired);
+        }
+        match kind.as_str() {
+            "bridge" => Ok(Enrollment::Bridge),
+            "device" => {
+                let raw = device_id.ok_or(Error::Storage)?;
+                let bytes: [u8; 32] = raw.as_slice().try_into().map_err(|_| Error::Storage)?;
+                let device = DeviceId::from_bytes(bytes).map_err(|_| Error::Storage)?;
+                Ok(Enrollment::Device(device))
+            }
+            _ => Err(Error::Storage),
+        }
+    }
+
     pub fn revoke(&mut self, peer_spki: &[u8]) -> Result<(), Error> {
         let tx = self
             .db

@@ -37,6 +37,13 @@ fn ca_and_member_certificates_complete_real_mutual_tls() {
     let relay_cert = reopened
         .issue(&relay_dir, Role::Server, "relay.test", UsageKind::Server)
         .unwrap();
+    let csr =
+        adbwire_pki::make_request(&bridge_dir, Role::Bridge, "bridge.test", UsageKind::Client)
+            .unwrap();
+    let csr_cert = reopened
+        .issue_request(&csr, "bridge.test", UsageKind::Client)
+        .unwrap();
+    assert_eq!(csr_cert.spki, bridge_cert.spki);
 
     let client = Endpoint::new(
         Role::Bridge,

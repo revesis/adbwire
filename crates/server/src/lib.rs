@@ -1,7 +1,8 @@
 //! Local control plane only. No relay transport is started here.
 use adbwire_config::{Mode, Server};
 use adbwire_identity::Role;
-use adbwire_registry::{DeviceId, Enrollment, MemberKind, Registry};
+use adbwire_pki::{Pki, UsageKind};
+use adbwire_registry::{DeviceId, Enrollment, EnrollmentToken, MemberKind, Registry};
 use adbwire_relay::Relay;
 use adbwire_transport::Endpoint;
 use rusqlite::{Connection, OpenFlags};
@@ -28,7 +29,7 @@ use tokio::{
 
 const REQUEST: &[u8] = b"status/1\n";
 const DEADLINE: Duration = Duration::from_secs(2);
-const MAX_REQUEST: usize = 4096;
+const MAX_REQUEST: usize = 16 * 1024;
 const SOCKET: &str = "admin.sock";
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +46,14 @@ enum RegistryRequest {
     List,
     #[serde(rename = "registry_revoke")]
     Revoke { peer_spki: String },
+    #[serde(rename = "registry_enroll")]
+    Enroll {
+        token: String,
+        device_id: String,
+        device_name: String,
+        membership_csr: String,
+        inner_csr: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,7 +185,11 @@ impl Drop for AdminSocket {
     }
 }
 
-fn handle_registry_request(line: &[u8], registry: &StdMutex<Registry>) -> io::Result<Vec<u8>> {
+fn handle_registry_request(
+    line: &[u8],
+    registry: &StdMutex<Registry>,
+    pki: &Option<Arc<StdMutex<Pki>>>,
+) -> io::Result<Vec<u8>> {
     let request: RegistryRequest = serde_json::from_slice(line)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid request"))?;
     let response = match request {
@@ -265,6 +278,107 @@ fn handle_registry_request(line: &[u8], registry: &StdMutex<Registry>) -> io::Re
                 Err(error) => registry_error(error),
             }
         }
+        RegistryRequest::Enroll {
+            token,
+            device_id,
+            device_name,
+            membership_csr,
+            inner_csr,
+        } => {
+            let Some(pki) = pki else {
+                return serde_json::to_vec(&json!({
+                    "ok":false,"error":"pki_unavailable",
+                    "message":"server started without --pki-dir"
+                }))
+                .map_err(io::Error::other);
+            };
+            let parse =
+                || -> Result<(EnrollmentToken, DeviceId, Vec<u8>, Vec<u8>), serde_json::Value> {
+                    let token_bytes = decode_hex(&token, 32)
+                    .filter(|bytes| bytes.len() == 32)
+                    .ok_or_else(|| json!({"ok":false,"error":"registry_args","message":"invalid token"}))?;
+                    let device_bytes: [u8; 32] = decode_hex(&device_id, 32)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| json!({"ok":false,"error":"registry_args","message":"invalid device id"}))?;
+                    let device = DeviceId::from_bytes(device_bytes)
+                    .map_err(|_| json!({"ok":false,"error":"registry_args","message":"invalid device id"}))?;
+                    let membership_csr = decode_hex(&membership_csr, 16 * 1024)
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| json!({"ok":false,"error":"registry_args","message":"invalid membership CSR"}))?;
+                    let inner_csr = decode_hex(&inner_csr, 16 * 1024)
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| json!({"ok":false,"error":"registry_args","message":"invalid inner CSR"}))?;
+                    let token = EnrollmentToken::from_bytes(token_bytes.try_into().unwrap());
+                    Ok((token, device, membership_csr, inner_csr))
+                };
+            let (token, device, membership_csr, inner_csr) = match parse() {
+                Ok(value) => value,
+                Err(value) => return serde_json::to_vec(&value).map_err(io::Error::other),
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| io::Error::other("clock"))?
+                .as_secs();
+            let invite = {
+                let registry = registry
+                    .lock()
+                    .map_err(|_| io::Error::other("registry state"))?;
+                registry.invite_role(&token, now)
+            };
+            match invite {
+                Ok(Enrollment::Device(expected)) if expected == device => {}
+                Ok(_) => {
+                    return serde_json::to_vec(&json!({
+                        "ok":false,"error":"registry_mismatch",
+                        "message":"invitation does not match this device"
+                    }))
+                    .map_err(io::Error::other);
+                }
+                Err(error) => {
+                    return serde_json::to_vec(&registry_error(error)).map_err(io::Error::other);
+                }
+            }
+            let (membership, inner, ca_der) = {
+                let pki = pki.lock().map_err(|_| io::Error::other("pki state"))?;
+                let membership =
+                    match pki.issue_request(&membership_csr, &device_name, UsageKind::Client) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return serde_json::to_vec(&json!({
+                                "ok":false,"error":error.code(),"message":error.to_string()
+                            }))
+                            .map_err(io::Error::other);
+                        }
+                    };
+                let inner = match pki.issue_request(&inner_csr, &device_name, UsageKind::Server) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return serde_json::to_vec(&json!({
+                            "ok":false,"error":error.code(),"message":error.to_string()
+                        }))
+                        .map_err(io::Error::other);
+                    }
+                };
+                (membership, inner, pki.ca_der().clone())
+            };
+            let redeemed = {
+                let mut registry = registry
+                    .lock()
+                    .map_err(|_| io::Error::other("registry state"))?;
+                registry.redeem(&token, &membership.spki, now)
+            };
+            if let Err(error) = redeemed {
+                return serde_json::to_vec(&registry_error(error)).map_err(io::Error::other);
+            }
+            json!({
+                "ok":true,
+                "membership_spki":encode_hex(&membership.spki),
+                "inner_spki":encode_hex(&inner.spki),
+                "membership_certificate":encode_hex(membership.certificate.as_ref()),
+                "inner_certificate":encode_hex(inner.certificate.as_ref()),
+                "ca_certificate":encode_hex(ca_der.as_ref())
+            })
+        }
         RegistryRequest::Revoke { peer_spki } => {
             let peer_spki = decode_hex(&peer_spki, 4096)
                 .filter(|bytes| !bytes.is_empty())
@@ -339,6 +453,7 @@ pub fn serve(
     runtime: &Path,
     data: &Path,
     relay_options: Option<RelayOptions>,
+    pki_dir: Option<PathBuf>,
 ) -> io::Result<()> {
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut term = signal(SignalKind::terminate())?;
@@ -348,6 +463,10 @@ pub fn serve(
         let registry = Arc::new(StdMutex::new(
             Registry::open(&data.join("registry")).map_err(io::Error::other)?,
         ));
+        let pki = pki_dir
+            .map(|dir| Pki::open(&dir).map(|value| Arc::new(StdMutex::new(value))))
+            .transpose()
+            .map_err(io::Error::other)?;
         let (relay_address, relay_task) = if let Some(options) = relay_options {
             let certificate = CertificateDer::from(read_der(&options.certificate)?);
             let root = CertificateDer::from(read_der(&options.root)?);
@@ -390,6 +509,7 @@ pub fn serve(
                     let (mut peer, _) = incoming?;
                     let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                     let registry = Arc::clone(&registry);
+                    let pki = pki.clone();
                     let relay_address = relay_address.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
@@ -419,7 +539,7 @@ pub fn serve(
                                 return Ok(());
                             }
                             let line = &request[..request.len() - 1];
-                            let response = handle_registry_request(line, &registry)?;
+                            let response = handle_registry_request(line, &registry, &pki)?;
                             peer.write_all(&response).await
                         }).await;
                     });

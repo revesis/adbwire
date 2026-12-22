@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 adbwire-identity = { path = "../identity" }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize", "x509-parser"] }
 ring = "0.17"
 rustix = { version = "1", features = ["fs", "process"] }
 thiserror.workspace = true

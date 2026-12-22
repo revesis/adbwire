@@ -243,6 +243,85 @@ fn server_starts_loopback_relay_and_reports_address() {
 }
 
 #[test]
+fn admin_enrollment_issues_device_bundle_from_one_command() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let pki_dir = root.join("pki");
+    adbwire_pki::Pki::init(&pki_dir).unwrap();
+    let mut command = command(root, SERVER);
+    command.arg("--pki-dir").arg(&pki_dir).stderr(Stdio::null());
+    let mut child = Server(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(child.0.try_wait().unwrap().is_none(), "early server exit");
+        if root.join("run/admin.sock").exists() && status(root)["status"]["pid"] == child.0.id() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "startup timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = root.join("bundle");
+    let device_id = "22".repeat(32);
+    let relay_pin = "aa".repeat(44);
+    let bridge_pin = "bb".repeat(44);
+    let out = Command::new(BIN)
+        .args(["device-enroll", "--output"])
+        .arg(&output)
+        .args(["--device-id", &device_id, "--relay", "127.0.0.1:17443"])
+        .args([
+            "--relay-server-name",
+            "relay.test",
+            "--relay-pin",
+            &relay_pin,
+        ])
+        .args([
+            "--device-server-name",
+            "device.test",
+            "--bridge-pin",
+            &bridge_pin,
+        ])
+        .arg("--json")
+        .arg("--runtime-dir")
+        .arg(root.join("run"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    let membership_spki = json["membership_spki"].as_str().unwrap();
+    for file in [
+        "membership/bridge.key",
+        "inner/server.key",
+        "membership.der",
+        "inner.der",
+        "ca.der",
+        "device-agent.json",
+    ] {
+        assert!(output.join(file).is_file(), "missing {file}");
+    }
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("device-agent.json")).unwrap()).unwrap();
+    assert_eq!(config["relay"], "127.0.0.1:17443");
+    assert_eq!(config["device_id"], device_id);
+    assert_eq!(
+        config["bridge_pin"], bridge_pin,
+        "device config must carry bridge pin"
+    );
+    let (ok, list) = admin_json(root, &["list"]);
+    assert!(ok);
+    let members = list["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["role"], "device");
+    assert_eq!(members[0]["peer_spki"], membership_spki);
+    assert_eq!(members[0]["revoked"], false);
+    drop(child);
+}
+
+#[test]
 fn server_rejects_non_loopback_relay_bind() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
