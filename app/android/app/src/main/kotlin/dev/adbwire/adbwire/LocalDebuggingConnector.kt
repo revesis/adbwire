@@ -6,16 +6,49 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Revalidates a fresh local adbd endpoint through NSD for every stream. */
-internal class LocalDebuggingConnector(context: Context) : LocalAdbConnector {
+internal class LocalDebuggingConnector(private val context: Context) : LocalAdbConnector {
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val main = Handler(Looper.getMainLooper())
 
+    private fun loopbackPort(): Int {
+        val file = File(context.filesDir, "local-adbd-port")
+        if (file.isFile) {
+            val text = runCatching { file.readText().trim() }.getOrNull()
+            val port = text?.toIntOrNull()
+            if (port != null && port in 1..65535) return port
+        }
+        return 5555
+    }
+
+    private fun connectLoopback(port: Int): Int {
+        val socket = Socket(Proxy.NO_PROXY)
+        return try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 600)
+            val descriptor = ParcelFileDescriptor.fromSocket(socket)
+            socket.close()
+            val fd = descriptor.detachFd()
+            descriptor.close()
+            fd
+        } catch (_: Exception) {
+            runCatching { socket.close() }
+            -1
+        }
+    }
+
     override fun openLocalAdb(): Int {
+        val local = connectLoopback(loopbackPort())
+        if (local >= 0) return local
         val probe = Probe()
         probe.start()
         val endpoint = try {
