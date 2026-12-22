@@ -1,0 +1,115 @@
+use adbwire_identity::{self, Role};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
+    IsCa, KeyPair, PKCS_ED25519,
+};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use std::{
+    fs,
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn bridge_command_binds_persistent_loopback_port_with_development_certificates() {
+    let temporary = tempdir().unwrap();
+    let root = temporary.path();
+    let identity_dir = root.join("identity");
+    adbwire_identity::init(&identity_dir, Role::Bridge).unwrap();
+    let der = adbwire_identity::load_pkcs8(&identity_dir, Role::Bridge).unwrap();
+    let key = KeyPair::from_pkcs8_der_and_sign_algo(
+        &PrivatePkcs8KeyDer::from(der.as_slice()),
+        &PKCS_ED25519,
+    )
+    .unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Ephemeral test root");
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate_for(&PKCS_ED25519).unwrap())
+        .unwrap();
+    let mut params = CertificateParams::new(vec!["relay.test".into()]).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "relay.test");
+    params.extended_key_usages = vec![Usage::ClientAuth];
+    let cert = params.signed_by(&key, &ca).unwrap().der().clone();
+    let cert_path = root.join("bridge.der");
+    let ca_path = root.join("ca.der");
+    fs::write(&cert_path, cert.as_ref()).unwrap();
+    fs::write(&ca_path, ca.der().as_ref()).unwrap();
+
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config_path = root.join("bridge.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "version = 1\n[bridge]\nrelay = \"127.0.0.1:9\"\nbind = \"127.0.0.1\"\nfirst_port = {port}\n[transport]\nmode = \"tcp\"\n"
+        ),
+    )
+    .unwrap();
+    let data_dir = root.join("bridge-data");
+    let pin = "aa".repeat(44);
+    let device_id = "11".repeat(32);
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_adbwire"))
+            .args(["bridge", "--config"])
+            .arg(&config_path)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--identity-dir")
+            .arg(&identity_dir)
+            .arg("--certificate")
+            .arg(&cert_path)
+            .arg("--root")
+            .arg(&ca_path)
+            .args(["--relay-server-name", "relay.test", "--relay-pin", &pin])
+            .args(["--device-id", &device_id, "--device-pin", &pin])
+            .args(["--device-server-name", "relay.test", "--alias", "phone"])
+            .args(["--port", &port.to_string()])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(child.0.try_wait().unwrap().is_none(), "bridge exited early");
+        if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bridge did not bind loopback port"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        fs::metadata(data_dir.join("bridge.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    drop(child);
+}

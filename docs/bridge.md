@@ -10,4 +10,17 @@
 
 `BridgeRuntime::from_endpoint` takes a bound `BridgeEndpoint`, relay address, outer membership client endpoint and inner end-to-end client endpoint. Each accepted local connection gets the next nonzero stream identifier, connects outbound to the relay over membership TLS, sends a bridge route request, completes end-to-end TLS to the device, then copies bytes transparently in both directions with `copy_bidirectional`. Handshake work is bounded by a configurable timeout (5 seconds by default); failures close the local connection. ADB bytes are never interpreted and never cross into a control channel.
 
+The CLI runs a bridge endpoint with explicit development inputs:
+
+~~~sh
+adbwire bridge --config bridge.toml \
+  --data-dir DIR --identity-dir DIR \
+  --certificate bridge.der --root ca.der \
+  --relay-server-name relay.test --relay-pin HEX \
+  --device-id HEX64 --device-pin HEX --device-server-name relay.test \
+  --alias phone [--port PORT]
+~~~
+
+It uses the bridge config's loopback bind and first_port, persists the mapping, resolves the configured relay address once and emits a JSON `bridge_ready` event on stderr before serving local connections. Certificate files and pins are explicit development inputs, not enrollment. The local listener is always loopback.
+
 Run `cargo test --locked -p adbwire-bridge`. Host tests verify persistence across reopen, stable port reuse, occupied existing-port refusal without remapping, alias uniqueness and rename, requested-port conflicts, storage permissions and non-loopback rejection. A second test runs the bridge against the loopback relay and a device test agent, forwards two local loopback connections over separate routes, completes inner mutual TLS and exchanges binary payloads in both directions. Tests bind only loopback ports and do not touch ADB or a real device.

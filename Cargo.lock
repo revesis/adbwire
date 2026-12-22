@@ -6,15 +6,18 @@ version = 4
 name = "adbwire"
 version = "0.0.1-dev"
 dependencies = [
+ "adbwire-bridge",
  "adbwire-config",
  "adbwire-identity",
  "adbwire-registry",
  "adbwire-server",
+ "adbwire-transport",
  "clap",
  "rcgen",
  "rustls-pki-types",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

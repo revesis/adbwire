@@ -1,5 +1,6 @@
 //! Persistent bridge device mappings and local loopback ADB endpoints.
 //! No relay connection, ADB protocol handling or Android integration.
+pub use adbwire_route::DeviceId as BridgeDeviceId;
 use adbwire_route::{DeviceId, RouteRequest, StreamId};
 use adbwire_transport::Endpoint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};

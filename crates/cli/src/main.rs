@@ -1,13 +1,16 @@
+use adbwire_bridge::{BridgeRuntime, BridgeStore};
 use adbwire_config::{self as config, Config};
 use adbwire_identity as identity;
 use adbwire_registry::{Enrollment, MemberKind, Registry};
+use adbwire_transport::Endpoint;
 use clap::{Parser, Subcommand, ValueEnum};
+use rustls_pki_types::CertificateDer;
 use serde_json::json;
 use std::{
     fs::File,
     io::{self, Read},
-    net::SocketAddr,
-    path::PathBuf,
+    net::{SocketAddr, ToSocketAddrs},
+    path::{Path, PathBuf},
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -67,6 +70,33 @@ enum Command {
     /// Manage the private relay membership registry (local files only).
     #[command(subcommand)]
     Registry(RegistryCommand),
+    /// Run a loopback bridge endpoint with explicit development certificates.
+    Bridge {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        identity_dir: PathBuf,
+        #[arg(long)]
+        certificate: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        relay_server_name: String,
+        #[arg(long)]
+        relay_pin: String,
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        device_pin: String,
+        #[arg(long)]
+        device_server_name: String,
+        #[arg(long, default_value = "device")]
+        alias: String,
+        #[arg(long)]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,6 +258,21 @@ fn runtime_path(dir: Option<PathBuf>) -> Result<PathBuf, Failure> {
             .map(|v| PathBuf::from(v).join("adbwire"))
     })
     .ok_or_else(|| Failure("runtime_dir", "set --runtime-dir or XDG_RUNTIME_DIR".into()))
+}
+
+fn read_der(path: &Path) -> Result<Vec<u8>, Failure> {
+    let file = File::open(path).map_err(|e| Failure("io", e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(65 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Failure("io", e.to_string()))?;
+    if bytes.is_empty() || bytes.len() > 64 * 1024 {
+        return Err(Failure(
+            "bridge_args",
+            "certificate file must be 1 through 65536 DER bytes".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn decode_hex(value: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -618,6 +663,100 @@ fn run(cmd: Command) -> Result<(), Failure> {
             }
         },
         Command::Registry(command) => run_registry(command),
+        Command::Bridge {
+            config,
+            data_dir,
+            identity_dir,
+            certificate,
+            root,
+            relay_server_name,
+            relay_pin,
+            device_id,
+            device_pin,
+            device_server_name,
+            alias,
+            port,
+        } => {
+            let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
+            let cfg = validate(file, Some(Role::Bridge))?;
+            let config::Role::Bridge(bridge_config) = cfg.role else {
+                unreachable!()
+            };
+            let relay_pin = decode_hex(&relay_pin, 4096)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| Failure("bridge_args", "relay pin must be hex encoded".into()))?;
+            let device_pin = decode_hex(&device_pin, 4096)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| Failure("bridge_args", "device pin must be hex encoded".into()))?;
+            let device_bytes = decode_hex(&device_id, 32)
+                .filter(|bytes| bytes.len() == 32)
+                .ok_or_else(|| {
+                    Failure(
+                        "bridge_args",
+                        "device id must be 64 hexadecimal characters".into(),
+                    )
+                })?;
+            let device_bytes: [u8; 32] = device_bytes.try_into().unwrap();
+            let device_id = adbwire_registry::DeviceId::from_bytes(device_bytes)
+                .map_err(|_| Failure("bridge_args", "device id must not be all zero".into()))?;
+            let certificate = CertificateDer::from(read_der(&certificate)?);
+            let root = CertificateDer::from(read_der(&root)?);
+            let relay_endpoint = Endpoint::new(
+                identity::Role::Bridge,
+                &identity_dir,
+                vec![certificate.clone()],
+                vec![root.clone()],
+                &relay_server_name,
+                &relay_pin,
+            )
+            .map_err(|error| Failure("bridge", error.to_string()))?;
+            let device_endpoint = Endpoint::new(
+                identity::Role::Bridge,
+                &identity_dir,
+                vec![certificate],
+                vec![root],
+                &device_server_name,
+                &device_pin,
+            )
+            .map_err(|error| Failure("bridge", error.to_string()))?;
+            let relay_address = bridge_config
+                .relay
+                .to_socket_addrs()
+                .map_err(|e| Failure("bridge", e.to_string()))?
+                .next()
+                .ok_or_else(|| Failure("bridge", "relay address did not resolve".into()))?;
+            let mut store = BridgeStore::open(&data_dir)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let mapped = store
+                .endpoint(
+                    device_id,
+                    &alias,
+                    port,
+                    bridge_config.bind,
+                    bridge_config.first_port.get(),
+                )
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let local = mapped
+                .local_addr()
+                .map_err(|e| Failure("bridge", e.to_string()))?;
+            let runtime = BridgeRuntime::from_endpoint(
+                mapped,
+                relay_address,
+                relay_endpoint,
+                device_endpoint,
+            );
+            eprintln!(
+                "{}",
+                json!({"event":"bridge_ready","listen":local.to_string(),
+                    "alias":alias,"device_id":encode_hex(device_id.as_bytes())})
+            );
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| Failure("bridge", e.to_string()))?
+                .block_on(runtime.serve())
+                .map_err(|e| Failure("bridge", e.to_string()))
+        }
         Command::Config(ConfigCommand::Example { role }) => {
             print!(
                 "{}",
