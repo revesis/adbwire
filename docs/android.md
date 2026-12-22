@@ -15,6 +15,12 @@ Record API level, ABI, service type, method, outcome and sanitized failure categ
 
 Verified Home, Devices, Settings and Diagnostics on a physical phone. Dark mode survived exiting and reopening the activity; System mode was restored after the check. A manual debugging check populated Home with a local match for the current ADB port. These observations do not establish device pairing or internet connectivity to a relay.
 
+## Device agent JNI adapter
+
+`NativeCore.startDeviceAgent` / `stopDeviceAgent` / `deviceAgentRunning` and the Kotlin `DeviceAgent` wrapper manage a process-local `DeviceRuntime`. The development config JSON names the relay address, device id, role-specific key directories, membership/inner DER certificates, trust root, server names and expected SPKI pins; it is an explicit local development input, not enrollment or production provisioning. No Flutter UI or foreground service starts the agent yet.
+
+Each stream asks the Kotlin `LocalAdbConnector.openLocalAdb()` callback for a freshly validated, connected local socket fd; Rust treats a negative fd as unavailable and closes that stream. No arbitrary host/port API is exposed to the app. The Android adapter maps Rust `Io`/transport failures to closing the stream and exposes only boolean lifecycle results. Host unit tests cover config validation; the ARM64 JNI build verifies symbols. Physical-device agent operation remains unverified.
+
 ## Offline approval rehearsal
 
 Open **Devices → Practice session approval**. This is a simulation with one synthetic host (32 bytes of 0xa5), not a fingerprint received from a peer. It cannot initiate discovery, a socket, a timer service, host pairing or ADB. No real trust records are loaded or changed.

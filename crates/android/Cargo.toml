@@ -10,7 +10,14 @@ name = "adbwire"
 crate-type = ["cdylib"]
 
 [dependencies]
-adbwire-protocol = { path = "../protocol" }
 adbwire-core = { path = "../core" }
+adbwire-device = { path = "../device" }
+adbwire-identity = { path = "../identity" }
+adbwire-protocol = { path = "../protocol" }
+adbwire-route = { path = "../route" }
+adbwire-transport = { path = "../transport" }
 jni = "0.21.1"
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+rustls-pki-types = "1"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }

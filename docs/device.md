@@ -2,6 +2,10 @@
 
 `adbwire-device` is a host-testable outbound device runtime. It connects to the relay as a registered device member, holds an authenticated control channel and opens one authenticated data connection per notified stream. It does not access Android APIs, discover endpoints or interpret ADB; the Android platform adapter must revalidate the local adbd endpoint before passing it to this runtime.
 
+## Local endpoint provider
+
+The runtime calls a platform-provided `LocalProvider` for every stream. The provider must perform fresh local endpoint validation and return a newly connected local socket. The host runtime exposes `new_with_provider`; the default convenience constructor uses a fixed address for tests. The Android adapter exposes `LocalAdbConnector.openLocalAdb(): Int`, which must revalidate a local debugging endpoint and transfer ownership of a connected socket fd (or -1). Rust accepts no arbitrary host/port API for Android and calls the connector for each stream.
+
 ## Control and data flow
 
 1. The runtime connects outbound to the relay, completes device membership TLS 1.3 and sends an authenticated `Control(device_id)` request.

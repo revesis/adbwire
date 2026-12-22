@@ -1,5 +1,6 @@
 //! JNI boundary for local diagnostics. No networking or DNS.
 mod demo;
+mod device;
 mod runtime;
 use jni::{
     JNIEnv,
