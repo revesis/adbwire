@@ -33,3 +33,4 @@ Accepted decisions describe the target, not shipped features. D003 is superseded
 | D027 | MIT OR Apache-2.0 | Dual licensing. |
 | D028 | Risk-driven delivery | Validate phone constraints before relay investment. |
 | D029 | Linux node IDs use SHA-256 over raw Ed25519 public keys | Keep identity independent of certificate lifetimes. Provision each role explicitly; a node ID does not confer authority. |
+| D030 | Role-separated Android network binding | Keep local Wireless debugging on Wi-Fi while relay traffic uses validated cellular data when Wi-Fi has no internet; no process-wide network change and no fallback across networks. |

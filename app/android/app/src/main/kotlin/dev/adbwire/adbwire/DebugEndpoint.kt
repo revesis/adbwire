@@ -1,5 +1,6 @@
 package dev.adbwire.adbwire
 
+import android.net.ConnectivityManager
 import android.os.SystemClock
 import java.io.IOException
 import java.net.ConnectException
@@ -7,6 +8,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Proxy
 import java.net.Socket
 import java.net.SocketTimeoutException
 
@@ -35,9 +37,24 @@ internal class DebugEndpoint(
         }
     }
 
+    /** Prefer the network that owns this local address, not the default internet network. */
+    fun newSocket(manager: ConnectivityManager?): Socket? {
+        val socket = Socket(Proxy.NO_PROXY)
+        val network = manager?.let { DeviceNetworks.networkForAddress(it, address) }
+        if (network != null) {
+            try {
+                network.bindSocket(socket)
+            } catch (_: Exception) {
+                runCatching { socket.close() }
+                return null
+            }
+        }
+        return socket
+    }
+
     /** Connect a fresh owned socket after revalidating the local interface. */
-    fun connectFreshSocket(): Socket? {
-        val socket = Socket()
+    fun connectFreshSocket(manager: ConnectivityManager?): Socket? {
+        val socket = newSocket(manager) ?: return null
         return try {
             if (!isLocal()) {
                 socket.close()

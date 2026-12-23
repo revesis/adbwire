@@ -14,7 +14,6 @@ import android.os.SystemClock
 import android.system.Os
 import java.io.File
 import java.net.Socket
-import java.net.Proxy
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
@@ -328,7 +327,9 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
             !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
             return TcpResult.STALE
         }
-        val connection = Socket(Proxy.NO_PROXY)
+        val connection = fresh.newSocket(
+            getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        ) ?: return TcpResult.FAILED
         socketGeneration = fresh.generation
         socket = connection
         try {

@@ -155,3 +155,14 @@ The app does not read the host's ADB state. The comparison was performed separat
 ### JNI verification
 
 The ARM64 debug APK contained libadbwire.so and passed signature verification. On API 30, two consecutive diagnostic runs returned the Rust core version (0.0.1-dev) and the same local port as the active host ADB session. Kotlin supplies raw addresses and interface metadata, Rust validates the candidate, and Pigeon returns only the diagnostic report to Dart. No ADB socket was opened by the app.
+
+
+## Wi-Fi hotspot with cellular relay split
+
+Android Wireless debugging requires a Wi-Fi or Ethernet network even when mobile data is available. To use a local-only Wi-Fi hotspot (for example from another device without internet access), the device agent separates the two networks:
+
+- **Local ADB:** `LocalDebuggingConnector` still discovers `_adb-tls-connect._tcp.` through NSD and revalidates each endpoint. When the default network is cellular, it finds the Android `Network` that owns the local Wi-Fi address and binds the local ADB socket to that network before connecting to the loopback/local address. It does not use the relay network for local ADB.
+- **Relay:** Rust `DeviceRuntime` accepts an optional platform relay connector (`with_relay_provider`). On Android, every control and per-stream outbound relay connection calls Kotlin `openRelaySocket(host, port)`, which selects a network and transfers a connected fd back to Rust. The process default network is never changed.
+- **Selection policy:** `DeviceNetworks.relayNetwork` keeps the active default network when it has validated internet access (for example Wi-Fi with internet, cellular, or a validated VPN). Otherwise it selects a validated cellular network with internet capability, then any cellular network with internet capability, and finally the default network. `openRelaySocket` binds the socket to that network, resolves the configured relay hostname on it, connects with a 4-second timeout, and fails closed with no fallback to a different network. Host and port are bounded and come only from the private `device-agent.json`; no Flutter or arbitrary host/port API is exposed.
+- **Lifecycle:** start the hotspot connection, enable Wireless debugging, then start the device agent. Network selection happens when each outbound connection is opened; changing networks may drop the active relay connection and requires restarting the device agent until automatic reconnection is implemented.
+- **Limits:** the local ADB path still depends on Android Wireless debugging and its NSD advertisement. The split does not make Wireless debugging work with cellular data alone, and it does not bypass Android's native ADB authorization. The relay's TLS identity and host approval checks are unchanged. The socket policy binds only relay connections to cellular; the local ADB socket is bound only to the local interface address. Physical validation of the split on the target devices is pending.

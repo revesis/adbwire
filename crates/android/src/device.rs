@@ -1,7 +1,9 @@
 //! Android JNI device agent controller. Production enrollment and UI lifecycle
 //! are not implemented; config and certificates are explicit local development
 //! inputs. The Kotlin connector owns fresh local endpoint validation per stream.
-use adbwire_device::{DeviceRuntime, Error as DeviceError, HostAuthorizer, LocalProvider};
+use adbwire_device::{
+    DeviceRuntime, Error as DeviceError, HostAuthorizer, LocalProvider, RelayConnector,
+};
 use adbwire_enroll::{EnrollPayload, enroll};
 use adbwire_identity::Role;
 use adbwire_pki::{UsageKind, make_request};
@@ -9,15 +11,15 @@ use adbwire_route::DeviceId;
 use adbwire_transport::Endpoint;
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JObject, JString},
-    sys::{jboolean, jstring},
+    objects::{GlobalRef, JObject, JString, JValue},
+    sys::{jboolean, jint, jstring},
 };
 use rustls_pki_types::CertificateDer;
 use serde::Deserialize;
 use std::{
     fs::File,
     io::Read,
-    net::ToSocketAddrs,
+    net::{SocketAddr, ToSocketAddrs},
     os::fd::FromRawFd,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -322,20 +324,22 @@ fn enroll_device_inner(bootstrap_path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn jni_provider(connector: GlobalRef, vm: JavaVM) -> Arc<LocalProvider> {
-    let state = Arc::new(Mutex::new(Some((vm, connector))));
+struct JniConnector {
+    vm: JavaVM,
+    connector: GlobalRef,
+}
+
+fn jni_provider(connector: Arc<JniConnector>) -> Arc<LocalProvider> {
     Arc::new(move || {
-        let guard = state.lock().map_err(|_| DeviceError::Local)?;
-        let Some((vm, connector)) = guard.as_ref() else {
-            return Err(DeviceError::Local);
-        };
-        let mut env = vm.attach_current_thread().map_err(|_| DeviceError::Local)?;
+        let mut env = connector
+            .vm
+            .attach_current_thread()
+            .map_err(|_| DeviceError::Local)?;
         let fd = env
-            .call_method(connector, "openLocalAdb", "()I", &[])
+            .call_method(connector.connector.as_obj(), "openLocalAdb", "()I", &[])
             .and_then(|value| value.i())
             .map_err(|_| DeviceError::Local)?;
         drop(env);
-        drop(guard);
         if fd < 0 {
             return Err(DeviceError::Local);
         }
@@ -343,6 +347,55 @@ fn jni_provider(connector: GlobalRef, vm: JavaVM) -> Arc<LocalProvider> {
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         Ok(stream)
     })
+}
+
+fn jni_relay_provider(
+    connector: Arc<JniConnector>,
+    host: String,
+    port: u16,
+) -> Arc<RelayConnector> {
+    let port = jint::from(port);
+    Arc::new(move || {
+        let mut env = connector
+            .vm
+            .attach_current_thread()
+            .map_err(|_| DeviceError::Relay)?;
+        let host_arg = env
+            .new_string(host.as_str())
+            .map_err(|_| DeviceError::Relay)?;
+        let fd = env
+            .call_method(
+                connector.connector.as_obj(),
+                "openRelaySocket",
+                "(Ljava/lang/String;I)I",
+                &[JValue::Object(&host_arg), JValue::Int(port)],
+            )
+            .and_then(|value| value.i())
+            .map_err(|_| DeviceError::Relay)?;
+        drop(env);
+        if fd < 0 {
+            return Err(DeviceError::Relay);
+        }
+        // Kotlin transfers ownership of a freshly connected relay socket fd.
+        let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        Ok(stream)
+    })
+}
+
+fn relay_target(value: &str) -> Result<(String, u16), &'static str> {
+    let (host, port) = value.rsplit_once(':').ok_or("config_relay")?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|trimmed| trimmed.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() || host.len() > 253 || host.chars().any(char::is_whitespace) {
+        return Err("config_relay");
+    }
+    let port: u16 = port.parse().map_err(|_| "config_relay")?;
+    if port == 0 {
+        return Err("config_relay");
+    }
+    Ok((host.to_string(), port))
 }
 
 fn start_agent(config_path: &str, connector: GlobalRef, vm: JavaVM) -> Result<(), &'static str> {
@@ -378,12 +431,9 @@ fn start_agent_inner(
     let device_id = DeviceId::from_bytes(device_bytes).map_err(|_| "config_device")?;
     let relay_pin = decode_hex(&config.relay_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
     let bridge_pin = decode_hex(&config.bridge_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
-    let relay_address = config
-        .relay
-        .to_socket_addrs()
-        .map_err(|_| "config_relay")?
-        .next()
-        .ok_or("config_relay")?;
+    let (relay_host, relay_port) = relay_target(&config.relay)?;
+    // Android's relay provider selects and binds the network per connection.
+    let relay_address = SocketAddr::from(([127, 0, 0, 1], 0));
     let membership_cert =
         CertificateDer::from(read_bounded(&config.membership_certificate, MAX_DER_BYTES)?);
     let inner_cert = CertificateDer::from(read_bounded(&config.inner_certificate, MAX_DER_BYTES)?);
@@ -406,13 +456,15 @@ fn start_agent_inner(
         &bridge_pin,
     )
     .map_err(|_| "config_endpoint")?;
+    let jni = Arc::new(JniConnector { vm, connector });
     let agent = DeviceRuntime::new_with_provider(
         relay_address,
         device_id,
         membership,
         inner,
-        jni_provider(connector, vm),
+        jni_provider(Arc::clone(&jni)),
     )
+    .with_relay_provider(jni_relay_provider(jni, relay_host, relay_port))
     .with_authorizer(android_authorizer())
     .with_stream_error(Arc::new(|error| {
         set_runtime_error(format!("forward:{error:?}"));
@@ -576,6 +628,29 @@ mod tests {
             "bridge_pin":"bb".repeat(44)
         })
         .to_string()
+    }
+
+    #[test]
+    fn relay_target_requires_bounded_host_and_port() {
+        assert_eq!(
+            relay_target("relay.example:443").unwrap(),
+            ("relay.example".to_string(), 443)
+        );
+        assert_eq!(
+            relay_target("[2001:db8::1]:443").unwrap(),
+            ("2001:db8::1".to_string(), 443)
+        );
+        for bad in [
+            "",
+            "relay.example",
+            ":443",
+            "relay.example:",
+            "relay.example:0",
+            "relay.example:70000",
+            "bad host:443",
+        ] {
+            assert_eq!(relay_target(bad).unwrap_err(), "config_relay");
+        }
     }
 
     #[test]

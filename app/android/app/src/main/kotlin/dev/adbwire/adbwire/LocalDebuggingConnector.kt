@@ -1,6 +1,7 @@
 package dev.adbwire.adbwire
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
@@ -19,7 +20,47 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Revalidates a fresh local adbd endpoint through NSD for every stream. */
 internal class LocalDebuggingConnector(private val context: Context) : LocalAdbConnector {
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val main = Handler(Looper.getMainLooper())
+
+    private fun transferFd(socket: Socket): Int {
+        return try {
+            val descriptor = ParcelFileDescriptor.fromSocket(socket)
+            socket.close()
+            val fd = descriptor.detachFd()
+            descriptor.close()
+            fd
+        } catch (_: Exception) {
+            runCatching { socket.close() }
+            -1
+        }
+    }
+
+    override fun openRelaySocket(host: String, port: Int): Int {
+        if (host.isEmpty() || host.length > 253 || port !in 1..65535) return -1
+        val network = DeviceNetworks.relayNetwork(connectivity)
+        val socket = Socket(Proxy.NO_PROXY)
+        return try {
+            socket.tcpNoDelay = true
+            val timeout = 4000
+            if (network != null) {
+                network.bindSocket(socket)
+                val address = network.getAllByName(host).firstOrNull()
+                if (address == null) {
+                    runCatching { socket.close() }
+                    return -1
+                }
+                socket.connect(InetSocketAddress(address, port), timeout)
+            } else {
+                socket.connect(InetSocketAddress(host, port), timeout)
+            }
+            transferFd(socket)
+        } catch (error: Exception) {
+            Log.w("AdbwireAgent", "relay socket: " + error.javaClass.simpleName)
+            runCatching { socket.close() }
+            -1
+        }
+    }
 
     private fun loopbackPort(): Int? {
         val file = File(context.filesDir, "local-adbd-port")
@@ -63,17 +104,8 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
             probe.finish(null)
             return -1
         }
-        val socket = endpoint.connectFreshSocket() ?: return -1
-        return try {
-            val descriptor = ParcelFileDescriptor.fromSocket(socket)
-            socket.close()
-            val fd = descriptor.detachFd()
-            descriptor.close()
-            fd
-        } catch (_: Exception) {
-            runCatching { socket.close() }
-            -1
-        }
+        val socket = endpoint.connectFreshSocket(connectivity) ?: return -1
+        return transferFd(socket)
     }
 
     private data class EndpointResult(val endpoint: DebugEndpoint?)

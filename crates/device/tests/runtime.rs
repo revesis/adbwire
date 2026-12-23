@@ -1,5 +1,5 @@
 use adbwire_bridge::{BridgeRuntime, BridgeStore};
-use adbwire_device::DeviceRuntime;
+use adbwire_device::{DeviceRuntime, Error as DeviceError};
 use adbwire_identity::{self, Role};
 use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
@@ -13,7 +13,10 @@ use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
     net::{IpAddr, Ipv4Addr},
     num::NonZeroUsize,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -238,6 +241,12 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
         vec![fixture.ca.der().clone()],
         &fixture.bridge_member.spki(),
     );
+    let connector_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&connector_calls);
+    let relay_provider = Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        std::net::TcpStream::connect(relay_address).map_err(DeviceError::Io)
+    });
     let device_runtime = DeviceRuntime::new(
         relay_address,
         fixture.device_id,
@@ -245,6 +254,7 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
         device_inner,
         adb_address,
     )
+    .with_relay_provider(relay_provider)
     .with_authorizer(Arc::new(|_| true))
     .with_handshake_timeout(Duration::from_secs(5));
     let (ready_sender, ready_receiver) = oneshot::channel();
@@ -270,6 +280,7 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
             .expect("end-to-end local exchange timed out");
     }
 
+    assert!(connector_calls.load(Ordering::SeqCst) >= 3);
     device_task.abort();
     let _ = device_task.await;
     bridge_task.abort();

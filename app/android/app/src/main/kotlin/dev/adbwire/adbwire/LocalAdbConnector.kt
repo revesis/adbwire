@@ -4,4 +4,7 @@ package dev.adbwire.adbwire
  *  Return a newly owned, already-connected socket fd, or -1. */
 internal interface LocalAdbConnector {
     fun openLocalAdb(): Int
+
+    /** Open one outbound relay socket on the selected internet network. */
+    fun openRelaySocket(host: String, port: Int): Int
 }

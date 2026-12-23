@@ -17,6 +17,7 @@ use tokio::{
 };
 
 pub type LocalProvider = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
+pub type RelayConnector = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
 pub type HostAuthorizer = dyn Fn(&[u8]) -> bool + Send + Sync;
 pub type StreamErrorHandler = dyn Fn(&Error) + Send + Sync;
 
@@ -36,6 +37,8 @@ pub enum Error {
     Stream,
     #[error("local ADB endpoint is unavailable")]
     Local,
+    #[error("relay connection is unavailable")]
+    Relay,
     #[error("host was not approved")]
     Denied,
 }
@@ -46,6 +49,7 @@ pub struct DeviceRuntime {
     membership_endpoint: Arc<Endpoint>,
     inner_endpoint: Arc<Endpoint>,
     local_provider: Arc<LocalProvider>,
+    relay_provider: Option<Arc<RelayConnector>>,
     authorizer: Arc<HostAuthorizer>,
     stream_error: Option<Arc<StreamErrorHandler>>,
     handshake_timeout: Duration,
@@ -85,10 +89,18 @@ impl DeviceRuntime {
             membership_endpoint: Arc::new(membership_endpoint),
             inner_endpoint: Arc::new(inner_endpoint),
             local_provider,
+            relay_provider: None,
             authorizer: Arc::new(|_| false),
             stream_error: None,
             handshake_timeout: Duration::from_secs(5),
         }
+    }
+
+    /// Use a platform connector for every outbound relay connection. Returning
+    /// an error fails the connection without falling back to the default network.
+    pub fn with_relay_provider(mut self, provider: Arc<RelayConnector>) -> Self {
+        self.relay_provider = Some(provider);
+        self
     }
 
     pub fn with_authorizer(mut self, authorizer: Arc<HostAuthorizer>) -> Self {
@@ -126,12 +138,13 @@ impl DeviceRuntime {
             membership_endpoint,
             inner_endpoint,
             local_provider,
+            relay_provider,
             authorizer,
             stream_error,
             handshake_timeout,
         } = self;
-        let stream = TcpStream::connect(relay_addr).await?;
         let mut control = timeout(handshake_timeout, async {
+            let stream = connect_relay(relay_addr, relay_provider.clone()).await?;
             let mut outer = membership_endpoint.connect_async(stream).await?;
             WireRequest::Control(device_id)
                 .write_to_async(&mut outer)
@@ -175,6 +188,7 @@ impl DeviceRuntime {
             let membership_endpoint = Arc::clone(&membership_endpoint);
             let inner_endpoint = Arc::clone(&inner_endpoint);
             let local_provider = Arc::clone(&local_provider);
+            let relay_provider = relay_provider.clone();
             let authorizer = Arc::clone(&authorizer);
             let stream_error = stream_error.clone();
             tokio::spawn(async move {
@@ -184,6 +198,7 @@ impl DeviceRuntime {
                     membership_endpoint,
                     inner_endpoint,
                     local_provider,
+                    relay_provider,
                     authorizer,
                     stream_id,
                     bridge_pin,
@@ -199,6 +214,22 @@ impl DeviceRuntime {
     }
 }
 
+async fn connect_relay(
+    relay_addr: SocketAddr,
+    provider: Option<Arc<RelayConnector>>,
+) -> Result<TcpStream, Error> {
+    match provider {
+        Some(provider) => {
+            let raw = tokio::task::spawn_blocking(move || provider())
+                .await
+                .map_err(|_| Error::Relay)??;
+            raw.set_nonblocking(true).map_err(Error::Io)?;
+            TcpStream::from_std(raw).map_err(Error::Io)
+        }
+        None => Ok(TcpStream::connect(relay_addr).await?),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_stream(
     relay_addr: SocketAddr,
@@ -206,6 +237,7 @@ async fn forward_stream(
     membership_endpoint: Arc<Endpoint>,
     inner_endpoint: Arc<Endpoint>,
     local_provider: Arc<LocalProvider>,
+    relay_provider: Option<Arc<RelayConnector>>,
     authorizer: Arc<HostAuthorizer>,
     stream_id: StreamId,
     bridge_pin: Vec<u8>,
@@ -219,7 +251,7 @@ async fn forward_stream(
         return Err(Error::Denied);
     }
     let mut inner = timeout(handshake_timeout, async {
-        let stream = TcpStream::connect(relay_addr).await?;
+        let stream = connect_relay(relay_addr, relay_provider).await?;
         let mut outer = membership_endpoint.connect_async(stream).await?;
         RouteRequest::device(device_id, stream_id)
             .write_to_async(&mut outer)
