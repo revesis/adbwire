@@ -280,6 +280,11 @@ class _SettingsPanelState extends State<SettingsPanel> {
         return;
       }
       await refreshAgent();
+      for (var i = 0; i < 8 && _agentRunning != true; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        if (!mounted) return;
+        await refreshAgent();
+      }
     } catch (_) {
       if (mounted) setState(() => _agentRunning = false);
     }

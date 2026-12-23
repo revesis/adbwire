@@ -132,7 +132,9 @@ class DeviceAgentService : Service() {
         if (!config.isFile) {
             android.util.Log.w("AdbwireAgent", "missing device-agent configuration")
             stopSelf()
-        } else if (!DeviceAgent.start(config, LocalDebuggingConnector(this))) {
+        } else if (!DeviceAgent.start(config, LocalDebuggingConnector(this)) &&
+            !DeviceAgent.isRunning()
+        ) {
             android.util.Log.w("AdbwireAgent", "start rejected: ${DeviceAgent.lastError()}")
             stopSelf()
         } else {
