@@ -633,6 +633,34 @@ class NetworkEvents(private val binaryMessenger: BinaryMessenger, private val me
     }
   }
 }
+/** Generated class from Pigeon that represents Flutter messages that can be called from Kotlin. */
+class ApprovalEvents(private val binaryMessenger: BinaryMessenger, private val messageChannelSuffix: String = "") {
+  companion object {
+    /** The codec used by ApprovalEvents. */
+    val codec: MessageCodec<Any?> by lazy {
+      DiscoveryPigeonCodec()
+    }
+  }
+  suspend fun approvalChanged(pinArg: String?)
+{
+    val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+    return suspendCancellableCoroutine { continuation ->
+      val channelName = "dev.flutter.pigeon.adbwire.ApprovalEvents.approvalChanged$separatedMessageChannelSuffix"
+      val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
+      channel.send(listOf(pinArg)) {
+        if (it is List<*>) {
+          if (it.size > 1) {
+            continuation.resumeWithException(FlutterError(it[0] as String, it[1] as String, it[2] as String?))
+          } else {
+            continuation.resume(Unit)
+          }
+        } else {
+          continuation.resumeWithException(DiscoveryPigeonUtils.createConnectionError(channelName))
+        } 
+      }
+    }
+  }
+}
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface DiscoveryApi {
   suspend fun discover(pairing: Boolean): DiscoveryReport
@@ -646,6 +674,9 @@ interface DiscoveryApi {
   fun startDeviceAgent(): Boolean
   fun stopDeviceAgent()
   fun deviceAgentRunning(): Boolean
+  fun deviceAgentPendingApproval(): String
+  fun approveDeviceAgentHost(): Boolean
+  fun denyDeviceAgentHost(): Boolean
   fun networkSnapshot(): NetworkSnapshot
   fun readTheme(): String
   fun saveTheme(mode: String)
@@ -832,6 +863,51 @@ interface DiscoveryApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.deviceAgentRunning())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.deviceAgentPendingApproval$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.deviceAgentPendingApproval())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.approveDeviceAgentHost$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.approveDeviceAgentHost())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.denyDeviceAgentHost$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.denyDeviceAgentHost())
             } catch (exception: Throwable) {
               DiscoveryPigeonUtils.wrapError(exception)
             }

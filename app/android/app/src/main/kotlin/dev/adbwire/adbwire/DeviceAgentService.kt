@@ -15,8 +15,6 @@ class DeviceAgentService : Service() {
         private const val CHANNEL = "device-agent"
         private const val APPROVAL_CHANNEL = "device-agent-approval"
         private const val STOP = "dev.adbwire.adbwire.STOP_DEVICE_AGENT"
-        private const val APPROVE = "dev.adbwire.adbwire.APPROVE_DEVICE_HOST"
-        private const val DENY = "dev.adbwire.adbwire.DENY_DEVICE_HOST"
         private const val CONFIG = "device-agent.json"
 
         private fun notificationsEnabled(context: Context): Boolean {
@@ -59,7 +57,7 @@ class DeviceAgentService : Service() {
             if (pending.isNotEmpty()) {
                 if (pending != lastApproval) {
                     lastApproval = pending
-                    showApproval(pending)
+                    showApproval()
                 }
             } else if (lastApproval != null) {
                 lastApproval = null
@@ -74,7 +72,7 @@ class DeviceAgentService : Service() {
         manager.cancel(103)
     }
 
-    private fun showApproval(pin: String) {
+    private fun showApproval() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(
             NotificationChannel(
@@ -86,25 +84,13 @@ class DeviceAgentService : Service() {
         val open = PendingIntent.getActivity(
             this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
-        val approve = PendingIntent.getService(
-            this, 4,
-            Intent(this, DeviceAgentService::class.java).setAction(APPROVE),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val deny = PendingIntent.getService(
-            this, 5,
-            Intent(this, DeviceAgentService::class.java).setAction(DENY),
-            PendingIntent.FLAG_IMMUTABLE
-        )
         val notification = Notification.Builder(this, APPROVAL_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("adbwire · host approval requested")
-            .setContentText("Verify the host public key before approving")
-            .setStyle(Notification.BigTextStyle().bigText("Host public key (SPKI):\n$pin"))
+            .setContentText("Open adbwire to review and approve")
+            .setStyle(Notification.BigTextStyle().bigText("A host is requesting ADB access. Open adbwire to verify the host public key and approve or deny."))
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Approve", approve).build())
-            .addAction(Notification.Action.Builder(null, "Deny", deny).build())
             .build()
         manager.notify(103, notification)
     }
@@ -112,18 +98,6 @@ class DeviceAgentService : Service() {
     override fun onBind(intent: Intent) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == APPROVE) {
-            DeviceAgent.approveHost()
-            lastApproval = null
-            cancelApproval()
-            return START_NOT_STICKY
-        }
-        if (intent?.action == DENY) {
-            DeviceAgent.denyHost()
-            lastApproval = null
-            cancelApproval()
-            return START_NOT_STICKY
-        }
         if (intent == null || intent.action == STOP) {
             stopSelf()
             return START_NOT_STICKY

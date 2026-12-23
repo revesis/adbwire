@@ -36,10 +36,26 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     }
     private val eventsScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var monitor: NetworkMonitor
+    private var approvalEvents: ApprovalEvents? = null
+    private var lastApproval: String? = null
+    private val approvalPoller = object : Runnable {
+        override fun run() {
+            val pending = DeviceAgent.pendingApproval()
+            if (pending != lastApproval) {
+                lastApproval = pending
+                eventsScope.launch {
+                    runCatching { approvalEvents?.approvalChanged(pending) }
+                }
+            }
+            main.postDelayed(this, 500)
+        }
+    }
 
     override fun onStart() {
         super.onStart()
         monitor.start()
+        main.removeCallbacks(approvalPoller)
+        main.post(approvalPoller)
     }
 
     override fun onPause() {
@@ -50,6 +66,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     }
 
     override fun onStop() {
+        main.removeCallbacks(approvalPoller)
         monitor.stop()
         active?.finish(false)
         super.onStop()
@@ -78,6 +95,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val events = NetworkEvents(flutterEngine.dartExecutor.binaryMessenger)
+        approvalEvents = ApprovalEvents(flutterEngine.dartExecutor.binaryMessenger)
         monitor = NetworkMonitor(getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager) { value ->
             if (value == null || (candidate?.generation ?: socketGeneration)?.let { it != value.generation } == true) {
                 invalidateEndpoint()
@@ -92,6 +110,9 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         bootstrapContinuation = null
+        main.removeCallbacks(approvalPoller)
+        approvalEvents = null
+        lastApproval = null
         invalidateEndpoint()
         active?.finish(false)
         monitor.stop()
@@ -201,6 +222,12 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     }
 
     override fun deviceAgentRunning(): Boolean = DeviceAgent.isRunning()
+
+    override fun deviceAgentPendingApproval(): String = DeviceAgent.pendingApproval().orEmpty()
+
+    override fun approveDeviceAgentHost(): Boolean = DeviceAgent.approveHost()
+
+    override fun denyDeviceAgentHost(): Boolean = DeviceAgent.denyHost()
 
     override suspend fun discover(pairing: Boolean): DiscoveryReport = kotlin.coroutines.suspendCoroutine { continuation ->
         check(active == null && socket == null) { "Discovery is busy" }

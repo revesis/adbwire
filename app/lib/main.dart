@@ -87,8 +87,10 @@ class DiscoveryPage extends StatefulWidget {
 
 class _DiscoveryPageState extends State<DiscoveryPage>
     with WidgetsBindingObserver
-    implements NetworkEvents {
+    implements NetworkEvents, ApprovalEvents {
   NetworkSnapshot? network;
+  String? pendingApproval;
+  bool approvalBusy = false;
   bool unavailable = false;
   int revision = 0;
   int foreground = 0;
@@ -102,11 +104,14 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     NetworkEvents.setUp(this);
+    ApprovalEvents.setUp(this);
     refreshNetwork();
+    refreshApproval();
   }
 
   @override
   void dispose() {
+    ApprovalEvents.setUp(null);
     NetworkEvents.setUp(null);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -116,6 +121,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       refreshNetwork();
+      refreshApproval();
     } else if (state == AppLifecycleState.paused) {
       foreground++;
       revision++;
@@ -124,9 +130,59 @@ class _DiscoveryPageState extends State<DiscoveryPage>
         lastDebug = null;
         resetTcp();
         pausedSinceCheck = true;
+        pendingApproval = null;
+        approvalBusy = false;
         if (result != 'Not tested') result = 'App paused. Check again.';
       });
     }
+  }
+
+  @override
+  void approvalChanged(String? pin) {
+    if (!mounted) return;
+    final value = (pin == null || pin.isEmpty) ? null : pin;
+    if (value == pendingApproval) return;
+    setState(() {
+      pendingApproval = value;
+      if (value == null) approvalBusy = false;
+    });
+  }
+
+  Future<void> refreshApproval() async {
+    try {
+      final pin = await widget.api.deviceAgentPendingApproval();
+      approvalChanged(pin.isEmpty ? null : pin);
+    } catch (_) {
+      approvalChanged(null);
+    }
+  }
+
+  Future<void> respondApproval(bool approve) async {
+    if (approvalBusy || pendingApproval == null) return;
+    setState(() => approvalBusy = true);
+    bool ok = false;
+    try {
+      ok = approve
+          ? await widget.api.approveDeviceAgentHost()
+          : await widget.api.denyDeviceAgentHost();
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      approvalBusy = false;
+      pendingApproval = null;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? (approve ? 'Host request approved.' : 'Host request denied.')
+              : 'Host request expired or already handled.',
+        ),
+      ),
+    );
+    await refreshApproval();
   }
 
   Future<void> refreshNetwork() async {
@@ -394,6 +450,94 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     ],
   );
 
+  Widget approvalOverlay(BuildContext context, String pin) {
+    final theme = Theme.of(context);
+    return Positioned.fill(
+      child: ColoredBox(
+        color: const Color(0x99000000),
+        child: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Material(
+                borderRadius: BorderRadius.circular(28),
+                clipBehavior: Clip.antiAlias,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Icon(
+                        Icons.verified_user_outlined,
+                        size: 40,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        'Host approval requested',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.headlineSmall,
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'A host is requesting ADB access to this phone. Verify the host public key before approving.',
+                      ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'ADB access is not read-only; the host can control this phone.',
+                      ),
+                      const SizedBox(height: 16),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: SelectableText(
+                          pin,
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 12,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text('This request expires after 30 seconds.'),
+                      const SizedBox(height: 20),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: approvalBusy
+                                  ? null
+                                  : () => respondApproval(false),
+                              child: const Text('Deny'),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: FilledButton(
+                              onPressed: approvalBusy
+                                  ? null
+                                  : () => respondApproval(true),
+                              child: const Text('Approve'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final title = diagnostics
@@ -406,59 +550,70 @@ class _DiscoveryPageState extends State<DiscoveryPage>
         tab = 0;
       }
     });
-    return PopScope(
-      canPop: !diagnostics && tab == 0,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) back();
-      },
-      child: Scaffold(
-        appBar: AppBar(
-          leading: diagnostics ? BackButton(onPressed: back) : null,
-          title: !diagnostics && tab == 0
-              ? const Row(
-                  children: [WireMark(), SizedBox(width: 12), Text('adbwire')],
-                )
-              : Text(title),
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        PopScope(
+          canPop: !diagnostics && tab == 0,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) back();
+          },
+          child: Scaffold(
+            appBar: AppBar(
+              leading: diagnostics ? BackButton(onPressed: back) : null,
+              title: !diagnostics && tab == 0
+                  ? const Row(
+                      children: [
+                        WireMark(),
+                        SizedBox(width: 12),
+                        Text('adbwire'),
+                      ],
+                    )
+                  : Text(title),
+            ),
+            body: diagnostics
+                ? details()
+                : switch (tab) {
+                    0 => HomePanel(
+                      network: networkTile(),
+                      summary: lastDebug ?? 'Not checked on this network',
+                      open: openDiagnostics,
+                    ),
+                    1 => DevicesPanel(api: widget.api),
+                    _ => SettingsPanel(
+                      mode: widget.mode,
+                      onMode: widget.onMode,
+                      open: openDiagnostics,
+                      api: widget.api,
+                    ),
+                  },
+            bottomNavigationBar: diagnostics
+                ? null
+                : NavigationBar(
+                    selectedIndex: tab,
+                    onDestinationSelected: (value) =>
+                        setState(() => tab = value),
+                    destinations: const [
+                      NavigationDestination(
+                        icon: Icon(Icons.home_outlined),
+                        selectedIcon: Icon(Icons.home),
+                        label: 'Home',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.devices_outlined),
+                        label: 'Devices',
+                      ),
+                      NavigationDestination(
+                        icon: Icon(Icons.settings_outlined),
+                        selectedIcon: Icon(Icons.settings),
+                        label: 'Settings',
+                      ),
+                    ],
+                  ),
+          ),
         ),
-        body: diagnostics
-            ? details()
-            : switch (tab) {
-                0 => HomePanel(
-                  network: networkTile(),
-                  summary: lastDebug ?? 'Not checked on this network',
-                  open: openDiagnostics,
-                ),
-                1 => DevicesPanel(api: widget.api),
-                _ => SettingsPanel(
-                  mode: widget.mode,
-                  onMode: widget.onMode,
-                  open: openDiagnostics,
-                  api: widget.api,
-                ),
-              },
-        bottomNavigationBar: diagnostics
-            ? null
-            : NavigationBar(
-                selectedIndex: tab,
-                onDestinationSelected: (value) => setState(() => tab = value),
-                destinations: const [
-                  NavigationDestination(
-                    icon: Icon(Icons.home_outlined),
-                    selectedIcon: Icon(Icons.home),
-                    label: 'Home',
-                  ),
-                  NavigationDestination(
-                    icon: Icon(Icons.devices_outlined),
-                    label: 'Devices',
-                  ),
-                  NavigationDestination(
-                    icon: Icon(Icons.settings_outlined),
-                    selectedIcon: Icon(Icons.settings),
-                    label: 'Settings',
-                  ),
-                ],
-              ),
-      ),
+        if (pendingApproval != null) approvalOverlay(context, pendingApproval!),
+      ],
     );
   }
 }

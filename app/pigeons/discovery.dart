@@ -104,6 +104,12 @@ abstract class NetworkEvents {
   void changed(NetworkSnapshot? snapshot);
 }
 
+@FlutterApi()
+abstract class ApprovalEvents {
+  // Null means no host approval request is currently pending.
+  void approvalChanged(String? pin);
+}
+
 @HostApi()
 abstract class DiscoveryApi {
   @async
@@ -124,6 +130,9 @@ abstract class DiscoveryApi {
   bool startDeviceAgent();
   void stopDeviceAgent();
   bool deviceAgentRunning();
+  String deviceAgentPendingApproval();
+  bool approveDeviceAgentHost();
+  bool denyDeviceAgentHost();
   NetworkSnapshot networkSnapshot();
   String readTheme();
   void saveTheme(String mode);

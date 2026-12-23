@@ -66,6 +66,9 @@ class FakeDiscovery extends DiscoveryApi {
   }
 
   bool agentRunning = false;
+  String pendingApprovalPin = '';
+  int approveCalls = 0;
+  int denyCalls = 0;
   @override
   Future<bool> enrollDevice() async => false;
   @override
@@ -76,6 +79,23 @@ class FakeDiscovery extends DiscoveryApi {
   Future<void> stopDeviceAgent() async => agentRunning = false;
   @override
   Future<bool> deviceAgentRunning() async => agentRunning;
+  @override
+  Future<String> deviceAgentPendingApproval() async => pendingApprovalPin;
+  @override
+  Future<bool> approveDeviceAgentHost() async {
+    approveCalls++;
+    if (pendingApprovalPin.isEmpty) return false;
+    pendingApprovalPin = '';
+    return true;
+  }
+
+  @override
+  Future<bool> denyDeviceAgentHost() async {
+    denyCalls++;
+    if (pendingApprovalPin.isEmpty) return false;
+    pendingApprovalPin = '';
+    return true;
+  }
 
   DiscoveryReport report = DiscoveryReport(
     coreVersion: 'test-core',
@@ -466,5 +486,34 @@ void main() {
       find.textContaining('Local address match · port 12345'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('in-app approval shows the host key and approves', (
+    tester,
+  ) async {
+    final pin = List.filled(44, 'ab').join();
+    final api = FakeDiscovery()..pendingApprovalPin = pin;
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    expect(find.text('Host approval requested'), findsOneWidget);
+    expect(find.text(pin), findsOneWidget);
+    await tester.tap(find.text('Approve'));
+    await tester.pumpAndSettle();
+    expect(api.approveCalls, 1);
+    expect(find.text('Host approval requested'), findsNothing);
+    expect(find.text('Host request approved.'), findsOneWidget);
+  });
+
+  testWidgets('in-app approval can deny a host request', (tester) async {
+    final pin = List.filled(44, 'cd').join();
+    final api = FakeDiscovery()..pendingApprovalPin = pin;
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Deny'));
+    await tester.pumpAndSettle();
+    expect(api.denyCalls, 1);
+    expect(api.approveCalls, 0);
+    expect(find.text('Host approval requested'), findsNothing);
+    expect(find.text('Host request denied.'), findsOneWidget);
   });
 }
