@@ -805,6 +805,24 @@ class DiscoveryApi {
     return pigeonVar_replyValue! as bool;
   }
 
+  Future<String> deviceAgentStartHint() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.deviceAgentStartHint$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as String;
+  }
+
   Future<void> stopDeviceAgent() async {
     final pigeonVar_channelName =
         'dev.flutter.pigeon.adbwire.DiscoveryApi.stopDeviceAgent$pigeonVar_messageChannelSuffix';

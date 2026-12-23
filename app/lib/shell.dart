@@ -260,12 +260,22 @@ class _SettingsPanelState extends State<SettingsPanel> {
       if (_agentRunning == true) {
         await widget.api.stopDeviceAgent();
       } else if (!await widget.api.startDeviceAgent()) {
+        String hint = '';
+        try {
+          hint = await widget.api.deviceAgentStartHint();
+        } catch (_) {
+          hint = '';
+        }
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Device agent configuration is unavailable.'),
-            ),
-          );
+          final message = switch (hint) {
+            'config' => 'Device agent configuration is unavailable. Scan the enrollment QR first.',
+            'permission' =>
+              'Allow notifications for adbwire, then tap Start again.',
+            'notifications' => 'Notifications are disabled. Enable them for adbwire, then tap Start again.',
+            _ => 'Device agent could not be started. Try again.',
+          };
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(message)));
         }
         return;
       }

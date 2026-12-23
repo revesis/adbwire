@@ -137,6 +137,7 @@ abstract class DiscoveryApi {
   bool enrollBootstrapText(String text);
   String takePendingEnrollmentLink();
   bool startDeviceAgent();
+  String deviceAgentStartHint();
   void stopDeviceAgent();
   bool deviceAgentRunning();
   String deviceAgentPendingApproval();

@@ -702,6 +702,7 @@ interface DiscoveryApi {
   suspend fun enrollBootstrapText(text: String): Boolean
   fun takePendingEnrollmentLink(): String
   fun startDeviceAgent(): Boolean
+  fun deviceAgentStartHint(): String
   fun stopDeviceAgent()
   fun deviceAgentRunning(): Boolean
   fun deviceAgentPendingApproval(): String
@@ -896,6 +897,21 @@ interface DiscoveryApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.startDeviceAgent())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.deviceAgentStartHint$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.deviceAgentStartHint())
             } catch (exception: Throwable) {
               DiscoveryPigeonUtils.wrapError(exception)
             }

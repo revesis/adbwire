@@ -266,7 +266,28 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         return value
     }
 
-    override fun startDeviceAgent(): Boolean = DeviceAgentService.requestStart(this)
+    override fun startDeviceAgent(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
+            return false
+        }
+        return DeviceAgentService.requestStart(this)
+    }
+
+    override fun deviceAgentStartHint(): String {
+        if (!File(filesDir, "device-agent.json").isFile) return "config"
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return "permission"
+        }
+        if (!DeviceAgentService.notificationsEnabled(this)) return "notifications"
+        return ""
+    }
 
     override fun stopDeviceAgent() {
         DeviceAgentService.requestStop(this)

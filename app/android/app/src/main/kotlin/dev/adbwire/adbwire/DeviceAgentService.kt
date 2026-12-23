@@ -17,7 +17,7 @@ class DeviceAgentService : Service() {
         private const val STOP = "dev.adbwire.adbwire.STOP_DEVICE_AGENT"
         private const val CONFIG = "device-agent.json"
 
-        private fun notificationsEnabled(context: Context): Boolean {
+        fun notificationsEnabled(context: Context): Boolean {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Device agent", NotificationManager.IMPORTANCE_LOW)
