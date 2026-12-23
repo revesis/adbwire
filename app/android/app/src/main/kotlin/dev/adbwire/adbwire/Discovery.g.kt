@@ -661,6 +661,34 @@ class ApprovalEvents(private val binaryMessenger: BinaryMessenger, private val m
     }
   }
 }
+/** Generated class from Pigeon that represents Flutter messages that can be called from Kotlin. */
+class EnrollmentEvents(private val binaryMessenger: BinaryMessenger, private val messageChannelSuffix: String = "") {
+  companion object {
+    /** The codec used by EnrollmentEvents. */
+    val codec: MessageCodec<Any?> by lazy {
+      DiscoveryPigeonCodec()
+    }
+  }
+  suspend fun linkChanged(linkArg: String?)
+{
+    val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+    return suspendCancellableCoroutine { continuation ->
+      val channelName = "dev.flutter.pigeon.adbwire.EnrollmentEvents.linkChanged$separatedMessageChannelSuffix"
+      val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
+      channel.send(listOf(linkArg)) {
+        if (it is List<*>) {
+          if (it.size > 1) {
+            continuation.resumeWithException(FlutterError(it[0] as String, it[1] as String, it[2] as String?))
+          } else {
+            continuation.resume(Unit)
+          }
+        } else {
+          continuation.resumeWithException(DiscoveryPigeonUtils.createConnectionError(channelName))
+        } 
+      }
+    }
+  }
+}
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface DiscoveryApi {
   suspend fun discover(pairing: Boolean): DiscoveryReport
@@ -671,6 +699,8 @@ interface DiscoveryApi {
   fun timerSnapshot(): TimerSnapshot
   suspend fun importBootstrap(): Boolean
   suspend fun enrollDevice(): Boolean
+  suspend fun enrollBootstrapText(text: String): Boolean
+  fun takePendingEnrollmentLink(): String
   fun startDeviceAgent(): Boolean
   fun stopDeviceAgent()
   fun deviceAgentRunning(): Boolean
@@ -821,6 +851,40 @@ interface DiscoveryApi {
               }
               reply.reply(wrapped)
             }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.enrollBootstrapText$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val textArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.enrollBootstrapText(textArg))
+              } catch (exception: Throwable) {
+                DiscoveryPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.takePendingEnrollmentLink$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.takePendingEnrollmentLink())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
           }
         } else {
           channel.setMessageHandler(null)

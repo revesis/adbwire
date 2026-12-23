@@ -17,6 +17,7 @@ import java.net.Socket
 import java.net.Proxy
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
@@ -37,6 +38,8 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     private val eventsScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var monitor: NetworkMonitor
     private var approvalEvents: ApprovalEvents? = null
+    private var enrollmentEvents: EnrollmentEvents? = null
+    private var pendingEnrollmentLink: String? = null
     private var lastApproval: String? = null
     private val approvalPoller = object : Runnable {
         override fun run() {
@@ -48,6 +51,31 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
                 }
             }
             main.postDelayed(this, 500)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleEnrollmentIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleEnrollmentIntent(intent)
+    }
+
+    private fun handleEnrollmentIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme != "adbwire" || data.host != "enroll") return
+        val link = data.toString()
+        if (link.isEmpty() || link.length > 4096) return
+        pendingEnrollmentLink = link
+        val sink = enrollmentEvents
+        if (sink != null) {
+            eventsScope.launch {
+                runCatching { sink.linkChanged(link) }
+            }
         }
     }
 
@@ -96,6 +124,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         super.configureFlutterEngine(flutterEngine)
         val events = NetworkEvents(flutterEngine.dartExecutor.binaryMessenger)
         approvalEvents = ApprovalEvents(flutterEngine.dartExecutor.binaryMessenger)
+        enrollmentEvents = EnrollmentEvents(flutterEngine.dartExecutor.binaryMessenger)
         monitor = NetworkMonitor(getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager) { value ->
             if (value == null || (candidate?.generation ?: socketGeneration)?.let { it != value.generation } == true) {
                 invalidateEndpoint()
@@ -112,6 +141,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         bootstrapContinuation = null
         main.removeCallbacks(approvalPoller)
         approvalEvents = null
+        enrollmentEvents = null
         lastApproval = null
         invalidateEndpoint()
         active?.finish(false)
@@ -213,6 +243,27 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override suspend fun enrollDevice(): Boolean = withContext(Dispatchers.IO) {
         DeviceAgent.enroll(File(filesDir, "device-enroll.json"))
+    }
+
+    override suspend fun enrollBootstrapText(text: String): Boolean = withContext(Dispatchers.IO) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.isEmpty() || bytes.size > 64 * 1024) return@withContext false
+        val file = File(filesDir, "device-enroll.json")
+        try {
+            file.writeBytes(bytes)
+            Os.chmod(file.absolutePath, 0b110000000)
+        } catch (_: Exception) {
+            return@withContext false
+        }
+        val ok = DeviceAgent.enroll(file)
+        if (!ok) runCatching { file.delete() }
+        ok
+    }
+
+    override fun takePendingEnrollmentLink(): String {
+        val value = pendingEnrollmentLink ?: return ""
+        pendingEnrollmentLink = null
+        return value
     }
 
     override fun startDeviceAgent(): Boolean = DeviceAgentService.requestStart(this)

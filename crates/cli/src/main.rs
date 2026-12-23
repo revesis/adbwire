@@ -4,12 +4,13 @@ use adbwire_identity as identity;
 use adbwire_pki::{Pki, UsageKind};
 use adbwire_registry::{Enrollment, MemberKind, Registry};
 use adbwire_transport::Endpoint;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Parser, Subcommand, ValueEnum};
 use rustls_pki_types::CertificateDer;
 use serde_json::json;
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -108,6 +109,12 @@ enum Command {
         ca_file: PathBuf,
         #[arg(long, default_value_t = 300)]
         ttl: u64,
+        /// Print a scannable enrollment QR code to stdout.
+        #[arg(long)]
+        qr: bool,
+        /// Write a scannable enrollment QR code as an SVG file.
+        #[arg(long)]
+        qr_svg: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -701,6 +708,48 @@ fn run_registry(command: RegistryCommand) -> Result<(), Failure> {
     }
 }
 
+fn enrollment_link(document: &serde_json::Value) -> Result<String, String> {
+    let compact = serde_json::to_vec(document).map_err(|error| error.to_string())?;
+    if compact.is_empty() || compact.len() > 64 * 1024 {
+        return Err("bootstrap is too large".into());
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&compact)
+        .map_err(|error| error.to_string())?;
+    let compressed = encoder.finish().map_err(|error| error.to_string())?;
+    if compressed.len() > 1600 {
+        return Err("compressed bootstrap is too large for a QR code".into());
+    }
+    Ok(format!(
+        "adbwire://enroll?d={}",
+        URL_SAFE_NO_PAD.encode(compressed)
+    ))
+}
+
+fn render_enrollment_qr(link: &str, svg_path: Option<&Path>, terminal: bool) -> Result<(), String> {
+    let code = qrcode::QrCode::with_error_correction_level(link.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|error| error.to_string())?;
+    if terminal {
+        let image = code
+            .render::<qrcode::render::unicode::Dense1x2>()
+            .quiet_zone(true)
+            .build();
+        println!("{image}");
+    }
+    if let Some(path) = svg_path {
+        let svg = code
+            .render::<qrcode::render::svg::Color>()
+            .min_dimensions(320, 320)
+            .quiet_zone(true)
+            .build();
+        std::fs::write(path, svg).map_err(|error| error.to_string())?;
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn run(cmd: Command) -> Result<(), Failure> {
     match cmd {
         Command::Identity {
@@ -1005,6 +1054,8 @@ fn run(cmd: Command) -> Result<(), Failure> {
             bridge_pin,
             ca_file,
             ttl,
+            qr,
+            qr_svg,
             json: json_output,
         } => {
             let device_bytes = decode_hex(&device_id, 32)
@@ -1074,11 +1125,22 @@ fn run(cmd: Command) -> Result<(), Failure> {
             std::fs::write(&output, bytes).map_err(|error| Failure("io", error.to_string()))?;
             std::fs::set_permissions(&output, std::os::unix::fs::PermissionsExt::from_mode(0o600))
                 .map_err(|error| Failure("io", error.to_string()))?;
+            let qr_link = if qr || qr_svg.is_some() {
+                let link =
+                    enrollment_link(&document).map_err(|error| Failure("enrollment_qr", error))?;
+                render_enrollment_qr(&link, qr_svg.as_deref(), qr && !json_output)
+                    .map_err(|error| Failure("enrollment_qr", error))?;
+                Some(link)
+            } else {
+                None
+            };
             if json_output {
-                println!(
-                    "{}",
-                    json!({"ok":true,"output":output.to_string_lossy(),"device_id":device_id})
-                );
+                let mut value =
+                    json!({"ok":true,"output":output.to_string_lossy(),"device_id":device_id});
+                if let Some(link) = qr_link {
+                    value["qr_link"] = json!(link);
+                }
+                println!("{value}");
             } else {
                 println!("Device bootstrap written: {}", output.display());
             }
@@ -1454,5 +1516,25 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_link_round_trips_bootstrap() {
+        let document = json!({"enroll":"host:17444","relay":"host:443","token":"abc"});
+        let link = enrollment_link(&document).unwrap();
+        let encoded = link.strip_prefix("adbwire://enroll?d=").unwrap();
+        let compressed = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            document
+        );
     }
 }

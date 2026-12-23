@@ -110,6 +110,12 @@ abstract class ApprovalEvents {
   void approvalChanged(String? pin);
 }
 
+@FlutterApi()
+abstract class EnrollmentEvents {
+  // Signals that a deep-link enrollment request is waiting to be consumed.
+  void linkChanged(String? link);
+}
+
 @HostApi()
 abstract class DiscoveryApi {
   @async
@@ -127,6 +133,9 @@ abstract class DiscoveryApi {
   bool importBootstrap();
   @async
   bool enrollDevice();
+  @async
+  bool enrollBootstrapText(String text);
+  String takePendingEnrollmentLink();
   bool startDeviceAgent();
   void stopDeviceAgent();
   bool deviceAgentRunning();

@@ -6,6 +6,7 @@ environment:
   sdk: ^3.14.0
 dependencies:
   material_ui: ^1.14.0
+  mobile_scanner: ^7.5.1
   flutter:
     sdk: flutter
 dev_dependencies:

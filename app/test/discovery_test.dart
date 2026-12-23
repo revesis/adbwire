@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:adbwire/discovery.g.dart';
+import 'package:adbwire/enrollment_qr.dart';
 import 'package:adbwire/main.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:material_ui/material_ui.dart';
@@ -69,8 +72,23 @@ class FakeDiscovery extends DiscoveryApi {
   String pendingApprovalPin = '';
   int approveCalls = 0;
   int denyCalls = 0;
+  String pendingEnrollmentLink = '';
+  int enrollBootstrapCalls = 0;
   @override
   Future<bool> enrollDevice() async => false;
+  @override
+  Future<bool> enrollBootstrapText(String text) async {
+    enrollBootstrapCalls++;
+    return true;
+  }
+
+  @override
+  Future<String> takePendingEnrollmentLink() async {
+    final value = pendingEnrollmentLink;
+    pendingEnrollmentLink = '';
+    return value;
+  }
+
   @override
   Future<bool> importBootstrap() async => false;
   @override
@@ -515,5 +533,38 @@ void main() {
     expect(api.approveCalls, 0);
     expect(find.text('Host approval requested'), findsNothing);
     expect(find.text('Host request denied.'), findsOneWidget);
+  });
+
+  testWidgets('enrollment QR deep link enrolls and opens settings', (
+    tester,
+  ) async {
+    final bootstrap = jsonEncode({
+      'enroll': 'relay.example:17444',
+      'token': 'ab',
+    });
+    final encoded = base64Url
+        .encode(gzip.encode(utf8.encode(bootstrap)))
+        .replaceAll('=', '');
+    final api = FakeDiscovery()
+      ..pendingEnrollmentLink = 'adbwire://enroll?d=$encoded';
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    expect(api.enrollBootstrapCalls, 1);
+    expect(find.text('Scan enrollment QR'), findsOneWidget);
+    expect(
+      find.text('Device enrolled. Start the device agent in Settings.'),
+      findsOneWidget,
+    );
+  });
+
+  test('enrollment QR decoding rejects invalid payloads', () {
+    expect(decodeEnrollmentPayload('not-a-link'), isNull);
+    expect(decodeEnrollmentPayload('adbwire://enroll?d=@@@'), isNull);
+    expect(
+      decodeEnrollmentPayload(
+        'adbwire://enroll?d=${base64Url.encode(utf8.encode('not gzip'))}',
+      ),
+      isNull,
+    );
   });
 }

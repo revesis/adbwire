@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'discovery.g.dart';
+import 'enrollment_qr.dart';
 import 'session_demo.dart';
 
 class WireMark extends StatelessWidget {
@@ -237,6 +238,23 @@ class _SettingsPanelState extends State<SettingsPanel> {
     }
   }
 
+  Future<void> scanEnrollment() async {
+    final enrolled = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => EnrollmentScannerPage(api: widget.api),
+      ),
+    );
+    if (!mounted) return;
+    if (enrolled == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Device enrolled. Start the device agent.'),
+        ),
+      );
+    }
+    await refreshAgent();
+  }
+
   Future<void> toggleAgent() async {
     try {
       if (_agentRunning == true) {
@@ -279,6 +297,15 @@ class _SettingsPanelState extends State<SettingsPanel> {
         onSelectionChanged: (values) => onMode(values.single),
       ),
       const SizedBox(height: 24),
+      ListTile(
+        leading: const Icon(Icons.qr_code_scanner),
+        title: const Text('Scan enrollment QR'),
+        subtitle: const Text('One-scan device enrollment'),
+        trailing: OutlinedButton(
+          onPressed: scanEnrollment,
+          child: const Text('Scan'),
+        ),
+      ),
       ListTile(
         leading: const Icon(Icons.file_open_outlined),
         title: const Text('Enrollment file'),

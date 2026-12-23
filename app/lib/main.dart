@@ -4,6 +4,7 @@ import 'package:flutter/services.dart' show PlatformException;
 import 'package:material_ui/material_ui.dart';
 
 import 'discovery.g.dart';
+import 'enrollment_qr.dart';
 import 'runtime_card.dart';
 import 'shell.dart';
 
@@ -87,10 +88,11 @@ class DiscoveryPage extends StatefulWidget {
 
 class _DiscoveryPageState extends State<DiscoveryPage>
     with WidgetsBindingObserver
-    implements NetworkEvents, ApprovalEvents {
+    implements NetworkEvents, ApprovalEvents, EnrollmentEvents {
   NetworkSnapshot? network;
   String? pendingApproval;
   bool approvalBusy = false;
+  bool enrollmentLinkBusy = false;
   bool unavailable = false;
   int revision = 0;
   int foreground = 0;
@@ -105,12 +107,15 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     WidgetsBinding.instance.addObserver(this);
     NetworkEvents.setUp(this);
     ApprovalEvents.setUp(this);
+    EnrollmentEvents.setUp(this);
     refreshNetwork();
     refreshApproval();
+    refreshPendingEnrollmentLink();
   }
 
   @override
   void dispose() {
+    EnrollmentEvents.setUp(null);
     ApprovalEvents.setUp(null);
     NetworkEvents.setUp(null);
     WidgetsBinding.instance.removeObserver(this);
@@ -122,6 +127,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     if (state == AppLifecycleState.resumed) {
       refreshNetwork();
       refreshApproval();
+      refreshPendingEnrollmentLink();
     } else if (state == AppLifecycleState.paused) {
       foreground++;
       revision++;
@@ -134,6 +140,41 @@ class _DiscoveryPageState extends State<DiscoveryPage>
         approvalBusy = false;
         if (result != 'Not tested') result = 'App paused. Check again.';
       });
+    }
+  }
+
+  @override
+  void linkChanged(String? _) {
+    refreshPendingEnrollmentLink();
+  }
+
+  Future<void> refreshPendingEnrollmentLink() async {
+    if (enrollmentLinkBusy) return;
+    String link;
+    try {
+      link = await widget.api.takePendingEnrollmentLink();
+    } catch (_) {
+      return;
+    }
+    if (!mounted || link.isEmpty) return;
+    enrollmentLinkBusy = true;
+    final ok = await enrollQrPayload(widget.api, link);
+    enrollmentLinkBusy = false;
+    if (!mounted) return;
+    if (ok) {
+      setState(() {
+        tab = 2;
+        diagnostics = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Device enrolled. Start the device agent in Settings.'),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enrollment link expired or invalid.')),
+      );
     }
   }
 
