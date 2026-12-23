@@ -2,6 +2,7 @@ package dev.adbwire.adbwire
 
 import android.net.ConnectivityManager
 import android.os.SystemClock
+import android.util.Log
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Inet6Address
@@ -44,9 +45,11 @@ internal class DebugEndpoint(
         if (network != null) {
             try {
                 network.bindSocket(socket)
-            } catch (_: Exception) {
-                runCatching { socket.close() }
-                return null
+            } catch (error: Exception) {
+                // Android can reject binding to the underlying Wi-Fi network with
+                // EPERM while a VPN owns the app's default network. The local
+                // endpoint is still pinned by the source-address bind below.
+                Log.w("AdbwireAgent", "local network bind: " + error.javaClass.simpleName)
             }
         }
         return socket
@@ -54,28 +57,36 @@ internal class DebugEndpoint(
 
     /** Connect a fresh owned socket after revalidating the local interface. */
     fun connectFreshSocket(manager: ConnectivityManager?): Socket? {
-        val socket = newSocket(manager) ?: return null
+        val socket = newSocket(manager) ?: run {
+            Log.w("AdbwireAgent", "local socket: no network")
+            return null
+        }
+        var stage = "initial"
         return try {
             if (!isLocal()) {
                 socket.close()
                 return null
             }
+            stage = "bind"
             socket.bind(InetSocketAddress(address, 0))
             socket.tcpNoDelay = true
             if (!isLocal()) {
                 socket.close()
                 return null
             }
+            stage = "connect"
             socket.connect(InetSocketAddress(address, port), 1500)
             if (!isLocal()) {
                 socket.close()
                 return null
             }
             socket
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            Log.w("AdbwireAgent", "local socket " + stage + ": " + error.javaClass.simpleName)
             runCatching { socket.close() }
             null
-        } catch (_: SecurityException) {
+        } catch (error: SecurityException) {
+            Log.w("AdbwireAgent", "local socket " + stage + ": SecurityException")
             runCatching { socket.close() }
             null
         }
