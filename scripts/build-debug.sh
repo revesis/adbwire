@@ -8,6 +8,7 @@ for binary in aapt apksigner; do
     [[ -x "$tools/$binary" ]] || { echo "Missing $tools/$binary" >&2; exit 1; }
 done
 
+scripts/build-jni.sh
 (cd app && flutter build apk --debug --target-platform android-arm64)
 apk=app/build/app/outputs/flutter-apk/app-debug.apk
 "$tools/apksigner" verify --verbose "$apk"
