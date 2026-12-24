@@ -12,21 +12,21 @@ Release: `v0.0.1-dev` (debug APK)
   Wi-Fi while Relay traffic uses validated cellular when the default Wi-Fi has no
   internet.
 - No process-wide default-network change and no cross-network fallback are used.
-- Verified on a a physical Android 11 test phone (Android 11 / API 30):
-  - Wi-Fi hotspot `192.0.2.0/24` was unvalidated; cellular LTE
-    `198.51.100.0/30` was validated.
+- Verified on a physical Android 11 / API 30 test phone:
+  - The local Wi-Fi hotspot had no validated internet access; the cellular LTE
+    interface was validated.
   - Device agent registered at the public Relay while the Wi-Fi had no internet.
   - In-app approval succeeded and host ADB over Relay returned
-    `split-wifi-sim-ok / test phone / 30`.
+    `split-wifi-sim-ok` with the expected SDK level.
   - USB was used only for installation/observation; no USB data path,
     `local-adbd-port` file, or `adb tcpip` listener was used.
   - After unplugging USB, a fresh host ADB server connected to the local bridge
-    endpoint and returned `no-usb-split-ok / test phone / 30`.
+    endpoint and returned `no-usb-split-ok` with the expected SDK level.
 - Recorded in `docs/android.md`.
 
 ### VPN/proxy coexistence fix
 
-- With a VPN app active (`tun0`, VPN transport, all app UIDs routed), Android/OEM Android build
+- With a VPN app active (VPN interface, all app UIDs routed), the Android build
   rejected `Network.bindSocket` to the underlying Wi-Fi network with `EPERM`.
   Relay control and Relay data legs worked, but the local ADB leg failed with
   `forward:Local`.
@@ -35,7 +35,7 @@ Release: `v0.0.1-dev` (debug APK)
   the validated local interface IP before connecting. Failures remain fail-closed.
 - Verified with the VPN active through the public Relay:
   - In-app approval succeeded.
-  - Host ADB returned `vpn-relay-ok / test phone / 30`.
+  - Host ADB returned `vpn-relay-ok` with the expected SDK level.
   - USB was used only to foreground the app and tap Approve during automation;
     the host data path was the local bridge endpoint.
 - Recorded in `docs/android.md` under "VPN and proxy coexistence".
@@ -51,7 +51,6 @@ Release: `v0.0.1-dev` (debug APK)
   `165af648dc411018fc2444574a15c162f33cbb10941eeaa4a2f5d780da258a6c`
 - Checks passed: `scripts/check-all.sh`.
 
-
 ## Known limitations and next steps
 
 - `adb connect` retry storms can create many pending Relay legs. Approve promptly,
@@ -62,7 +61,7 @@ Release: `v0.0.1-dev` (debug APK)
 - The APK is still debug-signed. Production signing, PKI issuance/rotation, and
   release publishing remain open.
 - Other pending product work: persistent host approval allowlists, relay/agent
-  status UI, foreground-service resilience, OEM Android build Wireless-debugging-toggle
+  status UI, foreground-service resilience, OEM Wireless-debugging-toggle
   prompt, cleanup of old registry entries, and promoting the ARM64 musl
   cross-build recipe into `deploy/`.
 - Untested evidence gates: other vendors/Android versions, cellular-only,
