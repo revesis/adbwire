@@ -34,3 +34,4 @@ Accepted decisions describe the target, not shipped features. D003 is superseded
 | D028 | Risk-driven delivery | Validate phone constraints before relay investment. |
 | D029 | Linux node IDs use SHA-256 over raw Ed25519 public keys | Keep identity independent of certificate lifetimes. Provision each role explicitly; a node ID does not confer authority. |
 | D030 | Role-separated Android network binding | Keep local Wireless debugging on Wi-Fi while relay traffic uses validated cellular data when Wi-Fi has no internet; no process-wide network change and no fallback across networks. |
+| D031 | GitHub Releases for Android self-updates | Reuse tagged releases without a separate update server. Require a compatible ARM64 APK with a GitHub SHA-256 digest and release `SHA256SUMS`, fail closed on missing or mismatched metadata, download only from GitHub HTTPS hosts, and always hand installation to Android's PackageInstaller with explicit user confirmation. |

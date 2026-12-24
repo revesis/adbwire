@@ -43,6 +43,8 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
     private lateinit var monitor: NetworkMonitor
     private var approvalEvents: ApprovalEvents? = null
     private var enrollmentEvents: EnrollmentEvents? = null
+    private var updateEvents: UpdateEvents? = null
+    private val updater by lazy { ReleaseUpdater(this) }
     private var pendingEnrollmentLink: String? = null
     private var lastApproval: String? = null
     private val approvalPoller = object : Runnable {
@@ -118,6 +120,37 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         return "Android $version · Rust ${NativeCore.version()}"
     }
 
+    override fun appVersion(): String =
+        packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+
+    override suspend fun installUpdate(
+        tag: String,
+        assetName: String,
+        sha256: String,
+        expectedSize: Long
+    ): UpdateInstallResult = withContext(Dispatchers.IO) {
+        updater.install(tag, assetName, sha256, expectedSize) { downloaded, total ->
+            eventsScope.launch {
+                runCatching { updateEvents?.progress(downloaded, total) }
+            }
+        }
+    }
+
+    override fun openInstallPermissionSettings(): Boolean {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:$packageName")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     override fun networkSnapshot(): NetworkSnapshot = try {
         monitor.snapshot()
     } catch (_: SecurityException) {
@@ -184,6 +217,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         val events = NetworkEvents(flutterEngine.dartExecutor.binaryMessenger)
         approvalEvents = ApprovalEvents(flutterEngine.dartExecutor.binaryMessenger)
         enrollmentEvents = EnrollmentEvents(flutterEngine.dartExecutor.binaryMessenger)
+        updateEvents = UpdateEvents(flutterEngine.dartExecutor.binaryMessenger)
         monitor = NetworkMonitor(getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager) { value ->
             if (value == null || (candidate?.generation ?: socketGeneration)?.let { it != value.generation } == true) {
                 invalidateEndpoint()
@@ -201,6 +235,7 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         main.removeCallbacks(approvalPoller)
         approvalEvents = null
         enrollmentEvents = null
+        updateEvents = null
         lastApproval = null
         invalidateEndpoint()
         active?.finish(false)

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'discovery.g.dart';
 import 'enrollment_qr.dart';
 import 'session_demo.dart';
+import 'updates.dart';
 
 class WireMark extends StatelessWidget {
   const WireMark({super.key});
@@ -296,6 +297,104 @@ class DevicesPanel extends StatelessWidget {
   );
 }
 
+String formatDownloadSize(int bytes) {
+  if (bytes >= 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '$bytes B';
+}
+
+class UpdateTile extends StatelessWidget {
+  const UpdateTile({
+    super.key,
+    required this.installedVersion,
+    required this.check,
+    required this.checking,
+    required this.installing,
+    required this.downloaded,
+    required this.total,
+    required this.onCheck,
+    required this.onInstall,
+  });
+
+  final String installedVersion;
+  final UpdateCheckResult? check;
+  final bool checking;
+  final bool installing;
+  final int downloaded;
+  final int total;
+  final VoidCallback onCheck;
+  final VoidCallback onInstall;
+
+  @override
+  Widget build(BuildContext context) {
+    final status = check?.status;
+    final update = check?.update;
+    final fraction = total > 0
+        ? (downloaded / total).clamp(0.0, 1.0).toDouble()
+        : null;
+    String subtitle;
+    if (installing) {
+      final percent = fraction == null ? null : (fraction * 100).round();
+      subtitle = percent == null
+          ? 'Downloading update…'
+          : 'Downloading $percent% · ${formatDownloadSize(downloaded)} / ${formatDownloadSize(total)}';
+    } else if (checking) {
+      subtitle = installedVersion.isEmpty
+          ? 'Checking GitHub Releases…'
+          : 'Installed $installedVersion · Checking GitHub Releases…';
+    } else if (status == UpdateCheckStatus.available && update != null) {
+      subtitle =
+          'Installed $installedVersion · ${update.tag} available · ${formatDownloadSize(update.size)}';
+    } else if (status == UpdateCheckStatus.upToDate) {
+      subtitle = 'Installed $installedVersion · Up to date';
+    } else if (status == UpdateCheckStatus.unavailable) {
+      subtitle = 'Installed $installedVersion · Update check unavailable';
+    } else {
+      subtitle = installedVersion.isEmpty
+          ? 'Reading installed version…'
+          : 'Installed $installedVersion';
+    }
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Column(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.system_update_outlined),
+            title: const Text('App updates'),
+            subtitle: Text(subtitle),
+            trailing: installing || checking
+                ? const SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : status == UpdateCheckStatus.available
+                ? FilledButton(
+                    onPressed: onInstall,
+                    child: const Text('Update'),
+                  )
+                : OutlinedButton(
+                    onPressed: onCheck,
+                    child: Text(
+                      status == UpdateCheckStatus.unavailable
+                          ? 'Retry'
+                          : 'Check',
+                    ),
+                  ),
+          ),
+          if (installing)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+              child: LinearProgressIndicator(value: fraction),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class SettingsPanel extends StatefulWidget {
   const SettingsPanel({
     super.key,
@@ -303,12 +402,14 @@ class SettingsPanel extends StatefulWidget {
     required this.onMode,
     required this.open,
     required this.api,
+    required this.updateTile,
     this.wirelessPrompt,
   });
   final ThemeMode mode;
   final ValueChanged<ThemeMode> onMode;
   final VoidCallback open;
   final DiscoveryApi api;
+  final Widget updateTile;
   final Widget? wirelessPrompt;
 
   @override
@@ -497,6 +598,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
         trailing: const Icon(Icons.chevron_right),
         onTap: open,
       ),
+      widget.updateTile,
+      const SizedBox(height: 8),
       ListTile(
         leading: const Icon(Icons.info_outline),
         title: const Text('About adbwire'),

@@ -154,6 +154,18 @@ enum WirelessDebuggingState { enabled, disabled, unknown }
 
 enum AdbdState { running, stopped, unknown }
 
+enum UpdateInstallResult {
+  started,
+  permissionRequired,
+  insufficientStorage,
+  downloadFailed,
+  checksumFailed,
+  packageInvalid,
+  versionNotNewer,
+  signatureMismatch,
+  installFailed,
+}
+
 class DiscoveryReport {
   DiscoveryReport({
     required this.coreVersion,
@@ -471,20 +483,23 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is AdbdState) {
       buffer.putUint8(136);
       writeValue(buffer, value.index);
-    } else if (value is DiscoveryReport) {
+    } else if (value is UpdateInstallResult) {
       buffer.putUint8(137);
-      writeValue(buffer, value.encode());
-    } else if (value is DemoSnapshot) {
+      writeValue(buffer, value.index);
+    } else if (value is DiscoveryReport) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is TimerSnapshot) {
+    } else if (value is DemoSnapshot) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is AdbdStatus) {
+    } else if (value is TimerSnapshot) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is NetworkSnapshot) {
+    } else if (value is AdbdStatus) {
       buffer.putUint8(141);
+      writeValue(buffer, value.encode());
+    } else if (value is NetworkSnapshot) {
+      buffer.putUint8(142);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -519,14 +534,17 @@ class _PigeonCodec extends StandardMessageCodec {
         final value = readValue(buffer) as int?;
         return value == null ? null : AdbdState.values[value];
       case 137:
-        return DiscoveryReport.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : UpdateInstallResult.values[value];
       case 138:
-        return DemoSnapshot.decode(readValue(buffer)!);
+        return DiscoveryReport.decode(readValue(buffer)!);
       case 139:
-        return TimerSnapshot.decode(readValue(buffer)!);
+        return DemoSnapshot.decode(readValue(buffer)!);
       case 140:
-        return AdbdStatus.decode(readValue(buffer)!);
+        return TimerSnapshot.decode(readValue(buffer)!);
       case 141:
+        return AdbdStatus.decode(readValue(buffer)!);
+      case 142:
         return NetworkSnapshot.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -643,6 +661,48 @@ abstract class EnrollmentEvents {
           final String? arg_link = args[0] as String?;
           try {
             api.linkChanged(arg_link);
+            return wrapResponse(empty: true);
+          } on PlatformException catch (e) {
+            return wrapResponse(error: e);
+          } catch (e) {
+            return wrapResponse(
+              error: PlatformException(code: 'error', message: e.toString()),
+            );
+          }
+        });
+      }
+    }
+  }
+}
+
+abstract class UpdateEvents {
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  void progress(int downloaded, int total);
+
+  static void setUp(
+    UpdateEvents? api, {
+    BinaryMessenger? binaryMessenger,
+    String messageChannelSuffix = '',
+  }) {
+    messageChannelSuffix = messageChannelSuffix.isNotEmpty
+        ? '.$messageChannelSuffix'
+        : '';
+    {
+      final pigeonVar_channel = BasicMessageChannel<Object?>(
+        'dev.flutter.pigeon.adbwire.UpdateEvents.progress$messageChannelSuffix',
+        pigeonChannelCodec,
+        binaryMessenger: binaryMessenger,
+      );
+      if (api == null) {
+        pigeonVar_channel.setMessageHandler(null);
+      } else {
+        pigeonVar_channel.setMessageHandler((Object? message) async {
+          final List<Object?> args = message! as List<Object?>;
+          final int arg_downloaded = args[0]! as int;
+          final int arg_total = args[1]! as int;
+          try {
+            api.progress(arg_downloaded, arg_total);
             return wrapResponse(empty: true);
           } on PlatformException catch (e) {
             return wrapResponse(error: e);
@@ -1108,5 +1168,66 @@ class DiscoveryApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as String;
+  }
+
+  Future<String> appVersion() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.appVersion$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as String;
+  }
+
+  Future<UpdateInstallResult> installUpdate(
+    String tag,
+    String assetName,
+    String sha256,
+    int expectedSize,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.installUpdate$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[tag, assetName, sha256, expectedSize],
+    );
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as UpdateInstallResult;
+  }
+
+  Future<bool> openInstallPermissionSettings() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.openInstallPermissionSettings$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as bool;
   }
 }

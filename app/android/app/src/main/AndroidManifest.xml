@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:label="adbwire"
         android:name="${applicationName}"
@@ -15,6 +16,7 @@
         <service android:name=".DeviceAgentService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <receiver android:name=".InstallResultReceiver" android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

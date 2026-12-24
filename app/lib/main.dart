@@ -7,12 +7,14 @@ import 'discovery.g.dart';
 import 'enrollment_qr.dart';
 import 'runtime_card.dart';
 import 'shell.dart';
+import 'updates.dart';
 
 void main() => runApp(ProbeApp(api: DiscoveryApi()));
 
 class ProbeApp extends StatefulWidget {
-  const ProbeApp({super.key, required this.api});
+  const ProbeApp({super.key, required this.api, this.updates});
   final DiscoveryApi api;
+  final UpdateService? updates;
 
   @override
   State<ProbeApp> createState() => _ProbeAppState();
@@ -68,7 +70,12 @@ class _ProbeAppState extends State<ProbeApp> {
       colorSchemeSeed: const Color(0xff43c9ab),
       brightness: Brightness.dark,
     ),
-    home: DiscoveryPage(api: widget.api, mode: mode, onMode: saveTheme),
+    home: DiscoveryPage(
+      api: widget.api,
+      mode: mode,
+      onMode: saveTheme,
+      updates: widget.updates,
+    ),
   );
 }
 
@@ -78,17 +85,19 @@ class DiscoveryPage extends StatefulWidget {
     required this.api,
     required this.mode,
     required this.onMode,
+    this.updates,
   });
   final DiscoveryApi api;
   final ThemeMode mode;
   final ValueChanged<ThemeMode> onMode;
+  final UpdateService? updates;
   @override
   State<DiscoveryPage> createState() => _DiscoveryPageState();
 }
 
 class _DiscoveryPageState extends State<DiscoveryPage>
     with WidgetsBindingObserver
-    implements NetworkEvents, ApprovalEvents, EnrollmentEvents {
+    implements NetworkEvents, ApprovalEvents, EnrollmentEvents, UpdateEvents {
   NetworkSnapshot? network;
   String? pendingApproval;
   bool approvalBusy = false;
@@ -102,6 +111,13 @@ class _DiscoveryPageState extends State<DiscoveryPage>
   AdbdStatus? adbdStatus;
   bool wirelessDiscoveryMissed = false;
   bool openedWirelessSettings = false;
+  late final UpdateService updater = widget.updates ?? UpdateService();
+  UpdateCheckResult? updateCheck;
+  String installedVersion = '';
+  bool checkingUpdate = false;
+  bool installingUpdate = false;
+  int updateDownloaded = 0;
+  int updateTotal = 0;
   static const networkBudget = Duration(seconds: 2);
   static const discoveryBudget = Duration(seconds: 7);
 
@@ -112,6 +128,8 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     NetworkEvents.setUp(this);
     ApprovalEvents.setUp(this);
     EnrollmentEvents.setUp(this);
+    UpdateEvents.setUp(this);
+    loadAppVersion();
     refreshNetwork();
     refreshApproval();
     refreshPendingEnrollmentLink();
@@ -468,6 +486,181 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     });
   }
 
+  Future<void> loadAppVersion() async {
+    try {
+      final version = await widget.api.appVersion();
+      if (mounted) setState(() => installedVersion = version);
+    } catch (_) {
+      // The update tile stays honest when the installed version is unavailable.
+    }
+  }
+
+  @override
+  void progress(int downloaded, int total) {
+    if (!mounted || !installingUpdate) return;
+    setState(() {
+      updateDownloaded = downloaded;
+      updateTotal = total;
+    });
+  }
+
+  Future<void> checkUpdate() async {
+    if (checkingUpdate || installingUpdate) return;
+    setState(() => checkingUpdate = true);
+    var version = installedVersion;
+    if (version.isEmpty) {
+      try {
+        version = await widget.api.appVersion();
+      } catch (_) {
+        version = '';
+      }
+      if (mounted && version.isNotEmpty) {
+        setState(() => installedVersion = version);
+      }
+    }
+    final result = await updater.check(version);
+    if (!mounted) return;
+    setState(() {
+      checkingUpdate = false;
+      updateCheck = result;
+    });
+  }
+
+  Future<void> confirmUpdate() async {
+    final update = updateCheck?.update;
+    if (update == null || installingUpdate) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        final notes = update.notes;
+        return AlertDialog(
+          title: Text('Install ${update.tag}?'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Download ${formatDownloadSize(update.size)} from GitHub Releases and open the Android installer. Android verifies the package signature before installing.',
+                  ),
+                  if (notes != null) ...[
+                    const SizedBox(height: 16),
+                    Text(
+                      'Release notes',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(notes),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Download and install'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted || confirmed != true) return;
+    await installUpdate(update);
+  }
+
+  Future<void> installUpdate(ReleaseUpdate update) async {
+    if (installingUpdate) return;
+    setState(() {
+      installingUpdate = true;
+      updateDownloaded = 0;
+      updateTotal = update.size;
+    });
+    UpdateInstallResult result;
+    try {
+      result = await widget.api.installUpdate(
+        update.tag,
+        update.assetName,
+        update.sha256,
+        update.size,
+      );
+    } catch (_) {
+      result = UpdateInstallResult.installFailed;
+    }
+    if (!mounted) return;
+    setState(() => installingUpdate = false);
+    if (result == UpdateInstallResult.permissionRequired) {
+      await askInstallPermission();
+      return;
+    }
+    final message = switch (result) {
+      UpdateInstallResult.started =>
+        'Android installer opened. Confirm the update in the system prompt.',
+      UpdateInstallResult.permissionRequired => '',
+      UpdateInstallResult.insufficientStorage =>
+        'Not enough free storage for the update.',
+      UpdateInstallResult.downloadFailed =>
+        'Update download failed. Check the network and try again.',
+      UpdateInstallResult.checksumFailed =>
+        'Update failed SHA-256 verification.',
+      UpdateInstallResult.packageInvalid =>
+        'Downloaded file is not a valid adbwire update.',
+      UpdateInstallResult.versionNotNewer =>
+        'This release does not contain a newer adbwire build.',
+      UpdateInstallResult.signatureMismatch =>
+        'Update signature does not match this installation.',
+      UpdateInstallResult.installFailed =>
+        'Android installer could not be started.',
+    };
+    if (message.isNotEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Future<void> askInstallPermission() async {
+    final open = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Allow app installs'),
+        content: const Text(
+          'Android requires permission for adbwire to install updates. Open settings, enable Install unknown apps, then return and tap Update again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Close'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Open settings'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || open != true) return;
+    bool opened = false;
+    try {
+      opened = await widget.api.openInstallPermissionSettings();
+    } catch (_) {
+      opened = false;
+    }
+    if (!mounted || opened) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Could not open install permission settings. Open Android Settings manually.',
+        ),
+      ),
+    );
+  }
+
   void openDiagnostics() => setState(() => diagnostics = true);
   bool busy = false;
   String result = 'Not tested';
@@ -763,6 +956,16 @@ class _DiscoveryPageState extends State<DiscoveryPage>
                       onMode: widget.onMode,
                       open: openDiagnostics,
                       api: widget.api,
+                      updateTile: UpdateTile(
+                        installedVersion: installedVersion,
+                        check: updateCheck,
+                        checking: checkingUpdate,
+                        installing: installingUpdate,
+                        downloaded: updateDownloaded,
+                        total: updateTotal,
+                        onCheck: checkUpdate,
+                        onInstall: confirmUpdate,
+                      ),
                       wirelessPrompt: wirelessPrompt(),
                     ),
                   },

@@ -85,6 +85,18 @@ enum WirelessDebuggingState { enabled, disabled, unknown }
 
 enum AdbdState { running, stopped, unknown }
 
+enum UpdateInstallResult {
+  started,
+  permissionRequired,
+  insufficientStorage,
+  downloadFailed,
+  checksumFailed,
+  packageInvalid,
+  versionNotNewer,
+  signatureMismatch,
+  installFailed,
+}
+
 class AdbdStatus {
   AdbdStatus({required this.state, this.port, required this.localTcp});
   AdbdState state;
@@ -127,6 +139,11 @@ abstract class EnrollmentEvents {
   void linkChanged(String? link);
 }
 
+@FlutterApi()
+abstract class UpdateEvents {
+  void progress(int downloaded, int total);
+}
+
 @HostApi()
 abstract class DiscoveryApi {
   @async
@@ -162,4 +179,13 @@ abstract class DiscoveryApi {
   String readTheme();
   void saveTheme(String mode);
   String buildInfo();
+  String appVersion();
+  @async
+  UpdateInstallResult installUpdate(
+    String tag,
+    String assetName,
+    String sha256,
+    int expectedSize,
+  );
+  bool openInstallPermissionSettings();
 }

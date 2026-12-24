@@ -5,9 +5,12 @@ import 'dart:io';
 import 'package:adbwire/discovery.g.dart';
 import 'package:adbwire/enrollment_qr.dart';
 import 'package:adbwire/main.dart';
+import 'package:adbwire/updates.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'update_fixtures.dart';
 
 class FakeDiscovery extends DiscoveryApi {
   String theme = 'system';
@@ -20,6 +23,45 @@ class FakeDiscovery extends DiscoveryApi {
 
   @override
   Future<String> buildInfo() async => 'Android test · Rust test';
+
+  String appVersionValue = '0.0.1';
+  int appVersionCalls = 0;
+  @override
+  Future<String> appVersion() async {
+    appVersionCalls++;
+    return appVersionValue;
+  }
+
+  UpdateInstallResult installResult = UpdateInstallResult.started;
+  int installCalls = 0;
+  String? installTag;
+  String? installAsset;
+  String? installSha256;
+  int? installSize;
+  Completer<UpdateInstallResult>? waitingInstall;
+  @override
+  Future<UpdateInstallResult> installUpdate(
+    String tag,
+    String assetName,
+    String sha256,
+    int expectedSize,
+  ) async {
+    installCalls++;
+    installTag = tag;
+    installAsset = assetName;
+    installSha256 = sha256;
+    installSize = expectedSize;
+    if (waitingInstall != null) return waitingInstall!.future;
+    return installResult;
+  }
+
+  int openInstallSettingsCalls = 0;
+  bool openInstallSettingsResult = true;
+  @override
+  Future<bool> openInstallPermissionSettings() async {
+    openInstallSettingsCalls++;
+    return openInstallSettingsResult;
+  }
 
   NetworkSnapshot link = NetworkSnapshot(
     link: LinkType.wifi,
@@ -189,6 +231,30 @@ Future<void> openTcpDialog(WidgetTester tester, FakeDiscovery api) async {
   await tester.tap(find.text('Test local TCP'));
   await tester.pumpAndSettle();
   expect(api.tcpCalls, 0);
+}
+
+Future<void> openSettings(
+  WidgetTester tester,
+  FakeDiscovery api, {
+  UpdateService? updates,
+}) async {
+  await tester.pumpWidget(ProbeApp(api: api, updates: updates));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Settings'));
+  await tester.pumpAndSettle();
+  await tester.scrollUntilVisible(find.text('App updates'), 200);
+  await tester.pumpAndSettle();
+}
+
+Future<void> checkUpdateInSettings(
+  WidgetTester tester,
+  FakeDiscovery api,
+  FakeReleaseFetcher fetcher,
+) async {
+  await openSettings(tester, api, updates: UpdateService(fetcher: fetcher));
+  expect(api.installCalls, 0);
+  await tester.tap(find.text('Check'));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -793,6 +859,123 @@ void main() {
         'adbwire://enroll?d=${base64Url.encode(utf8.encode('not gzip'))}',
       ),
       isNull,
+    );
+  });
+
+  testWidgets('update check shows release and requires confirmation', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    final fetcher = FakeReleaseFetcher(
+      body: releasesJson([
+        releaseFixture(tag: 'v0.0.2-dev', body: 'Release highlights'),
+      ]),
+    );
+    await openSettings(tester, api, updates: UpdateService(fetcher: fetcher));
+    expect(find.textContaining('Installed 0.0.1'), findsOneWidget);
+    expect(fetcher.calls, 0);
+    await tester.tap(find.text('Check'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('v0.0.2-dev available'), findsOneWidget);
+    expect(find.textContaining('151.7 MB'), findsOneWidget);
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    expect(find.text('Install v0.0.2-dev?'), findsOneWidget);
+    expect(find.text('Release highlights'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(api.installCalls, 0);
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download and install'));
+    await tester.pumpAndSettle();
+    expect(api.installCalls, 1);
+    expect(api.installTag, 'v0.0.2-dev');
+    expect(api.installAsset, 'adbwire-android-arm64-debug.apk');
+    expect(api.installSha256, testSha256);
+    expect(api.installSize, 159118333);
+    expect(find.textContaining('Android installer opened'), findsOneWidget);
+  });
+
+  testWidgets('update check reports up to date and unavailable states', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    final fetcher = FakeReleaseFetcher(
+      body: releasesJson([releaseFixture(tag: 'v0.0.1-dev')]),
+    );
+    await openSettings(tester, api, updates: UpdateService(fetcher: fetcher));
+    await tester.tap(find.text('Check'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Up to date'), findsOneWidget);
+    expect(find.text('Update'), findsNothing);
+    fetcher
+      ..body = null
+      ..error = const FormatException('offline');
+    await tester.tap(find.text('Check'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Update check unavailable'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+  });
+
+  testWidgets('missing install permission offers Android settings', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..installResult = UpdateInstallResult.permissionRequired;
+    final fetcher = FakeReleaseFetcher(
+      body: releasesJson([releaseFixture(tag: 'v0.0.2-dev')]),
+    );
+    await checkUpdateInSettings(tester, api, fetcher);
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download and install'));
+    await tester.pumpAndSettle();
+    expect(find.text('Allow app installs'), findsOneWidget);
+    await tester.tap(find.text('Open settings'));
+    await tester.pumpAndSettle();
+    expect(api.openInstallSettingsCalls, 1);
+  });
+
+  testWidgets('update download reports native progress and failures', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..waitingInstall = Completer<UpdateInstallResult>();
+    final fetcher = FakeReleaseFetcher(
+      body: releasesJson([releaseFixture(tag: 'v0.0.2-dev')]),
+    );
+    await checkUpdateInSettings(tester, api, fetcher);
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download and install'));
+    await tester.pump();
+    final events = tester.state(find.byType(DiscoveryPage)) as UpdateEvents;
+    events.progress(80 * 1024 * 1024, 159118333);
+    await tester.pump();
+    expect(find.textContaining('Downloading'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    api.waitingInstall!.complete(UpdateInstallResult.checksumFailed);
+    await tester.pumpAndSettle();
+    expect(find.text('Update failed SHA-256 verification.'), findsOneWidget);
+  });
+
+  testWidgets('versionNotNewer and download failures are honest', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..installResult = UpdateInstallResult.versionNotNewer;
+    final fetcher = FakeReleaseFetcher(
+      body: releasesJson([releaseFixture(tag: 'v0.0.2-dev')]),
+    );
+    await checkUpdateInSettings(tester, api, fetcher);
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download and install'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('This release does not contain a newer adbwire build.'),
+      findsOneWidget,
     );
   });
 }

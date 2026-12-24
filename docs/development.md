@@ -36,6 +36,8 @@ scripts/build-debug.sh
 
 The Android Gradle preBuild task calls `scripts/build-jni.sh` from the repository root. On a Linux x86_64 host it uses the NDK API 30 ARM64 linker and builds the locked Rust workspace's JNI crate. The generated library lives under `app/build/adbwire-jni/arm64-v8a/`, not in source control. Running this script separately checks the native build and 16 KiB ELF segment alignment without changing the device.
 
+For an updateable Android release, bump `app/pubspec.yaml` `version: X.Y.Z+BUILD` before building so the APK version code increases. Release tags use `vX.Y.Z` or `vX.Y.Z-dev`; publish the ARM64 APK asset (`adbwire-android-arm64.apk` or `adbwire-android-arm64-debug.apk`) together with a matching `SHA256SUMS` entry. GitHub must also expose an asset `sha256:` digest; the app fails closed when either checksum source is missing or disagrees. The app's update tests are host widget/unit tests and do not exercise Android's installer.
+
 The ARM64 debug output is `app/build/app/outputs/flutter-apk/app-debug.apk`. The build script verifies the signature, native library entry, package name and minimum SDK and prints the SHA-256 digest. It does not install the APK. This diagnostic is not a production release. Gradle uses the NDK version specified by Flutter (28.2.13676358 for Flutter 3.50.4). The first build may download that side-by-side NDK even with a separate NDK installed.
 
 ## Containers

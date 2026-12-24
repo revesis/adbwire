@@ -334,6 +334,26 @@ enum class AdbdState(val raw: Int) {
   }
 }
 
+enum class UpdateInstallResult(val raw: Int) {
+  STARTED(0),
+  PERMISSION_REQUIRED(1),
+  INSUFFICIENT_STORAGE(2),
+  DOWNLOAD_FAILED(3),
+  CHECKSUM_FAILED(4),
+  PACKAGE_INVALID(5),
+  VERSION_NOT_NEWER(6),
+  SIGNATURE_MISMATCH(7),
+  INSTALL_FAILED(8);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): UpdateInstallResult? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 /** Generated class from Pigeon that represents data sent in messages. */
 data class DiscoveryReport (
   val coreVersion: String,
@@ -618,26 +638,31 @@ private open class DiscoveryPigeonCodec : StandardMessageCodec() {
         }
       }
       137.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          DiscoveryReport.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          UpdateInstallResult.ofRaw(it.toInt())
         }
       }
       138.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DemoSnapshot.fromList(it)
+          DiscoveryReport.fromList(it)
         }
       }
       139.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          TimerSnapshot.fromList(it)
+          DemoSnapshot.fromList(it)
         }
       }
       140.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          AdbdStatus.fromList(it)
+          TimerSnapshot.fromList(it)
         }
       }
       141.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          AdbdStatus.fromList(it)
+        }
+      }
+      142.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
           NetworkSnapshot.fromList(it)
         }
@@ -679,24 +704,28 @@ private open class DiscoveryPigeonCodec : StandardMessageCodec() {
         stream.write(136)
         writeValue(stream, value.raw.toLong())
       }
-      is DiscoveryReport -> {
+      is UpdateInstallResult -> {
         stream.write(137)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is DemoSnapshot -> {
+      is DiscoveryReport -> {
         stream.write(138)
         writeValue(stream, value.toList())
       }
-      is TimerSnapshot -> {
+      is DemoSnapshot -> {
         stream.write(139)
         writeValue(stream, value.toList())
       }
-      is AdbdStatus -> {
+      is TimerSnapshot -> {
         stream.write(140)
         writeValue(stream, value.toList())
       }
-      is NetworkSnapshot -> {
+      is AdbdStatus -> {
         stream.write(141)
+        writeValue(stream, value.toList())
+      }
+      is NetworkSnapshot -> {
+        stream.write(142)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -789,6 +818,34 @@ class EnrollmentEvents(private val binaryMessenger: BinaryMessenger, private val
     }
   }
 }
+/** Generated class from Pigeon that represents Flutter messages that can be called from Kotlin. */
+class UpdateEvents(private val binaryMessenger: BinaryMessenger, private val messageChannelSuffix: String = "") {
+  companion object {
+    /** The codec used by UpdateEvents. */
+    val codec: MessageCodec<Any?> by lazy {
+      DiscoveryPigeonCodec()
+    }
+  }
+  suspend fun progress(downloadedArg: Long, totalArg: Long)
+{
+    val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+    return suspendCancellableCoroutine { continuation ->
+      val channelName = "dev.flutter.pigeon.adbwire.UpdateEvents.progress$separatedMessageChannelSuffix"
+      val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
+      channel.send(listOf(downloadedArg, totalArg)) {
+        if (it is List<*>) {
+          if (it.size > 1) {
+            continuation.resumeWithException(FlutterError(it[0] as String, it[1] as String, it[2] as String?))
+          } else {
+            continuation.resume(Unit)
+          }
+        } else {
+          continuation.resumeWithException(DiscoveryPigeonUtils.createConnectionError(channelName))
+        } 
+      }
+    }
+  }
+}
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface DiscoveryApi {
   suspend fun discover(pairing: Boolean): DiscoveryReport
@@ -815,6 +872,9 @@ interface DiscoveryApi {
   fun readTheme(): String
   fun saveTheme(mode: String)
   fun buildInfo(): String
+  fun appVersion(): String
+  suspend fun installUpdate(tag: String, assetName: String, sha256: String, expectedSize: Long): UpdateInstallResult
+  fun openInstallPermissionSettings(): Boolean
 
   companion object {
     /** The codec used by DiscoveryApi. */
@@ -1201,6 +1261,58 @@ interface DiscoveryApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.buildInfo())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.appVersion$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.appVersion())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.installUpdate$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val tagArg = args[0] as String
+            val assetNameArg = args[1] as String
+            val sha256Arg = args[2] as String
+            val expectedSizeArg = args[3] as Long
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.installUpdate(tagArg, assetNameArg, sha256Arg, expectedSizeArg))
+              } catch (exception: Throwable) {
+                DiscoveryPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.openInstallPermissionSettings$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.openInstallPermissionSettings())
             } catch (exception: Throwable) {
               DiscoveryPigeonUtils.wrapError(exception)
             }
