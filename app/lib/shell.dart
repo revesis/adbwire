@@ -44,16 +44,140 @@ class _WirePainter extends CustomPainter {
   bool shouldRepaint(_WirePainter oldDelegate) => false;
 }
 
+class AdbdStatusTile extends StatelessWidget {
+  const AdbdStatusTile({
+    super.key,
+    required this.status,
+    required this.busy,
+    required this.onRefresh,
+  });
+  final AdbdStatus? status;
+  final bool busy;
+  final VoidCallback onRefresh;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final current = status;
+    final (label, detail, icon, color) = switch (current?.state) {
+      AdbdState.running => (
+        current!.port != null ? 'Running · port ${current.port}' : 'Running',
+        current.localTcp
+            ? 'Saved local TCP endpoint responds.'
+            : 'Wireless debugging service was discovered.',
+        Icons.check_circle_outline,
+        theme.colorScheme.primary,
+      ),
+      AdbdState.stopped => (
+        'Not running',
+        current!.localTcp
+            ? 'Saved local TCP endpoint did not respond.'
+            : 'Wireless debugging is off or adbd is not advertising.',
+        Icons.error_outline,
+        theme.colorScheme.error,
+      ),
+      AdbdState.unknown => (
+        'Not verified',
+        'Run a debugging discovery check to verify the local ADB service.',
+        Icons.help_outline,
+        theme.colorScheme.outline,
+      ),
+      null => (
+        'Checking…',
+        'Reading local ADB status.',
+        Icons.help_outline,
+        theme.colorScheme.outline,
+      ),
+    };
+    return ListTile(
+      leading: Icon(icon, color: color),
+      title: Text('ADB daemon · $label'),
+      subtitle: Text(detail),
+      trailing: IconButton(
+        tooltip: 'Refresh ADB daemon status',
+        icon: const Icon(Icons.refresh),
+        onPressed: busy ? null : onRefresh,
+      ),
+    );
+  }
+}
+
+class WirelessDebuggingPrompt extends StatelessWidget {
+  const WirelessDebuggingPrompt({
+    super.key,
+    required this.disabled,
+    required this.discoveryMissed,
+    required this.onOpenSettings,
+  });
+  final bool disabled;
+  final bool discoveryMissed;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final title = disabled
+        ? 'Wireless debugging is off'
+        : discoveryMissed
+        ? 'Wireless debugging is not advertising'
+        : 'Wireless debugging is off';
+    return Card(
+      color: theme.colorScheme.errorContainer,
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.wifi_tethering_error_rounded,
+                  color: theme.colorScheme.onErrorContainer,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      color: theme.colorScheme.onErrorContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Android may turn it off after changing Wi-Fi. Open Developer options, turn Wireless debugging on, then restart the device agent if it is not reconnecting.',
+              style: TextStyle(color: theme.colorScheme.onErrorContainer),
+            ),
+            const SizedBox(height: 14),
+            FilledButton.icon(
+              onPressed: onOpenSettings,
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('Open Wireless debugging'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class HomePanel extends StatelessWidget {
   const HomePanel({
     super.key,
     required this.network,
     required this.summary,
     required this.open,
+    this.wirelessPrompt,
+    this.adbdStatus,
   });
   final Widget network;
   final String summary;
   final VoidCallback open;
+  final Widget? wirelessPrompt;
+  final Widget? adbdStatus;
 
   @override
   Widget build(BuildContext context) {
@@ -107,13 +231,25 @@ class HomePanel extends StatelessWidget {
         Text('This phone', style: theme.textTheme.titleMedium),
         const SizedBox(height: 8),
         network,
+        if (wirelessPrompt != null) ...[
+          wirelessPrompt!,
+          const SizedBox(height: 16),
+        ],
         Card(
           margin: EdgeInsets.zero,
-          child: ListTile(
-            title: const Text('Wireless debugging'),
-            subtitle: Text(summary),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: open,
+          child: Column(
+            children: [
+              ListTile(
+                title: const Text('Wireless debugging'),
+                subtitle: Text(summary),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: open,
+              ),
+              if (adbdStatus != null) ...[
+                const Divider(height: 1),
+                adbdStatus!,
+              ],
+            ],
           ),
         ),
       ],
@@ -167,11 +303,13 @@ class SettingsPanel extends StatefulWidget {
     required this.onMode,
     required this.open,
     required this.api,
+    this.wirelessPrompt,
   });
   final ThemeMode mode;
   final ValueChanged<ThemeMode> onMode;
   final VoidCallback open;
   final DiscoveryApi api;
+  final Widget? wirelessPrompt;
 
   @override
   State<SettingsPanel> createState() => _SettingsPanelState();
@@ -339,6 +477,11 @@ class _SettingsPanelState extends State<SettingsPanel> {
           child: const Text('Enroll'),
         ),
       ),
+      if (widget.wirelessPrompt != null) ...[
+        const SizedBox(height: 12),
+        widget.wirelessPrompt!,
+        const SizedBox(height: 12),
+      ],
       ListTile(
         leading: const Icon(Icons.person_search),
         title: const Text('Device agent'),

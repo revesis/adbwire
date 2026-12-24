@@ -306,6 +306,34 @@ enum class LinkType(val raw: Int) {
   }
 }
 
+enum class WirelessDebuggingState(val raw: Int) {
+  ENABLED(0),
+  DISABLED(1),
+  UNKNOWN(2);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): WirelessDebuggingState? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
+enum class AdbdState(val raw: Int) {
+  RUNNING(0),
+  STOPPED(1),
+  UNKNOWN(2);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): AdbdState? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 /** Generated class from Pigeon that represents data sent in messages. */
 data class DiscoveryReport (
   val coreVersion: String,
@@ -446,6 +474,51 @@ data class TimerSnapshot (
 }
 
 /** Generated class from Pigeon that represents data sent in messages. */
+data class AdbdStatus (
+  val state: AdbdState,
+  val port: Long? = null,
+  val localTcp: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): AdbdStatus {
+      val state = pigeonVar_list[0] as AdbdState
+      val port = pigeonVar_list[1] as Long?
+      val localTcp = pigeonVar_list[2] as Boolean
+      return AdbdStatus(state, port, localTcp)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      state,
+      port,
+      localTcp,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as AdbdStatus
+    return DiscoveryPigeonUtils.deepEquals(this.state, other.state) && DiscoveryPigeonUtils.deepEquals(this.port, other.port) && DiscoveryPigeonUtils.deepEquals(this.localTcp, other.localTcp)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.state)
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.port)
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.localTcp)
+    return result
+  }
+  override fun toString(): String {
+    return "AdbdStatus(state=$state, port=$port, localTcp=$localTcp)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
 data class NetworkSnapshot (
   val link: LinkType,
   val ipv4: Boolean,
@@ -535,21 +608,36 @@ private open class DiscoveryPigeonCodec : StandardMessageCodec() {
         }
       }
       135.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          DiscoveryReport.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          WirelessDebuggingState.ofRaw(it.toInt())
         }
       }
       136.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          DemoSnapshot.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          AdbdState.ofRaw(it.toInt())
         }
       }
       137.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          TimerSnapshot.fromList(it)
+          DiscoveryReport.fromList(it)
         }
       }
       138.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          DemoSnapshot.fromList(it)
+        }
+      }
+      139.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          TimerSnapshot.fromList(it)
+        }
+      }
+      140.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          AdbdStatus.fromList(it)
+        }
+      }
+      141.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
           NetworkSnapshot.fromList(it)
         }
@@ -583,20 +671,32 @@ private open class DiscoveryPigeonCodec : StandardMessageCodec() {
         stream.write(134)
         writeValue(stream, value.raw.toLong())
       }
-      is DiscoveryReport -> {
+      is WirelessDebuggingState -> {
         stream.write(135)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is DemoSnapshot -> {
+      is AdbdState -> {
         stream.write(136)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is TimerSnapshot -> {
+      is DiscoveryReport -> {
         stream.write(137)
         writeValue(stream, value.toList())
       }
-      is NetworkSnapshot -> {
+      is DemoSnapshot -> {
         stream.write(138)
+        writeValue(stream, value.toList())
+      }
+      is TimerSnapshot -> {
+        stream.write(139)
+        writeValue(stream, value.toList())
+      }
+      is AdbdStatus -> {
+        stream.write(140)
+        writeValue(stream, value.toList())
+      }
+      is NetworkSnapshot -> {
+        stream.write(141)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -709,6 +809,9 @@ interface DiscoveryApi {
   fun approveDeviceAgentHost(): Boolean
   fun denyDeviceAgentHost(): Boolean
   fun networkSnapshot(): NetworkSnapshot
+  fun wirelessDebuggingState(): WirelessDebuggingState
+  fun openWirelessDebuggingSettings(): Boolean
+  suspend fun adbdStatus(): AdbdStatus
   fun readTheme(): String
   fun saveTheme(mode: String)
   fun buildInfo(): String
@@ -1007,6 +1110,53 @@ interface DiscoveryApi {
               DiscoveryPigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.wirelessDebuggingState$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.wirelessDebuggingState())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.openWirelessDebuggingSettings$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.openWirelessDebuggingSettings())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.adbdStatus$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.adbdStatus())
+              } catch (exception: Throwable) {
+                DiscoveryPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
           }
         } else {
           channel.setMessageHandler(null)

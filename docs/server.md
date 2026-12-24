@@ -22,6 +22,32 @@ target/debug/adbwire admin status --runtime-dir "$HOME/.local/run/adbwire" --jso
 
 Omit both runtime arguments to use `$XDG_RUNTIME_DIR/adbwire` when XDG_RUNTIME_DIR is set. Stop with Ctrl+C or SIGTERM. Service lifecycle events go to stderr as JSON. Configuration is validated once at startup. Restart to apply changes.
 
+## Launch profile
+
+Instead of repeating the launch flags, pass a JSON profile with `--profile` (or `-p`):
+
+~~~sh
+target/debug/adbwire server --profile server-profile.json
+~~~
+
+~~~json
+{
+  "config": "server.toml",
+  "runtime_dir": "run",
+  "data_dir": "data",
+  "relay_bind": "127.0.0.1:17443",
+  "identity_dir": "relay-identity",
+  "relay_cert": "relay.der",
+  "relay_ca": "ca.der",
+  "relay_server_name": "relay.example.org",
+  "allow_public": true,
+  "pki_dir": "pki",
+  "enroll_bind": "0.0.0.0:17444"
+}
+~~~
+
+Relative paths resolve against the profile file's directory. The profile is bounded to 64 KiB and rejects unknown fields. It holds paths, addresses and the public server name only; private keys remain in the identity directory. Do not combine `--profile` with explicit server launch flags. `relay_bind`, `identity_dir`, `relay_cert`, `relay_ca`, `relay_server_name` and `enroll_bind` follow the same all-or-nothing relay validation as the flags.
+
 ## Optional loopback relay
 
 Pass all five relay options together to start the [loopback relay](relay.md) in the same process and Tokio runtime:

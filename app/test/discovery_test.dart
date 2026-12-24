@@ -48,6 +48,33 @@ class FakeDiscovery extends DiscoveryApi {
     return link;
   }
 
+  WirelessDebuggingState wirelessState = WirelessDebuggingState.enabled;
+  bool openWirelessSettingsResult = true;
+  int openWirelessSettingsCalls = 0;
+
+  @override
+  Future<WirelessDebuggingState> wirelessDebuggingState() async =>
+      wirelessState;
+
+  @override
+  Future<bool> openWirelessDebuggingSettings() async {
+    openWirelessSettingsCalls++;
+    return openWirelessSettingsResult;
+  }
+
+  AdbdStatus adbdStatusValue = AdbdStatus(
+    state: AdbdState.running,
+    port: 23456,
+    localTcp: false,
+  );
+  int adbdStatusCalls = 0;
+
+  @override
+  Future<AdbdStatus> adbdStatus() async {
+    adbdStatusCalls++;
+    return adbdStatusValue;
+  }
+
   bool switchDuringProbe = false;
   int ticks = -1;
   @override
@@ -381,7 +408,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.textContaining('port 12345'), findsOneWidget);
+    expect(
+      find.textContaining('Local address match · port 12345'),
+      findsOneWidget,
+    );
   });
   testWidgets('a new default network invalidates the displayed port', (
     tester,
@@ -536,6 +566,202 @@ void main() {
     expect(find.text('Host approval requested'), findsNothing);
     expect(find.text('Host request denied.'), findsOneWidget);
   });
+
+  testWidgets(
+    'wireless debugging guidance opens settings and clears on return',
+    (tester) async {
+      final api = FakeDiscovery()
+        ..wirelessState = WirelessDebuggingState.disabled;
+      await tester.pumpWidget(ProbeApp(api: api));
+      await tester.pumpAndSettle();
+      expect(find.text('Wireless debugging is off'), findsOneWidget);
+      await tester.ensureVisible(find.text('Open Wireless debugging'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open Wireless debugging'));
+      await tester.pumpAndSettle();
+      expect(api.openWirelessSettingsCalls, 1);
+      api.wirelessState = WirelessDebuggingState.enabled;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('Wireless debugging is off'), findsNothing);
+      expect(find.textContaining('Wireless debugging is on'), findsOneWidget);
+    },
+  );
+
+  testWidgets('wireless settings launch failure shows manual guidance', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..wirelessState = WirelessDebuggingState.disabled
+      ..openWirelessSettingsResult = false;
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Open Wireless debugging'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open Wireless debugging'));
+    await tester.pumpAndSettle();
+    expect(api.openWirelessSettingsCalls, 1);
+    expect(
+      find.textContaining('Could not open Wireless debugging settings'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('zero debugging announcements prompt for wireless debugging', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..report = DiscoveryReport(
+        coreVersion: 'test-core',
+        seen: 0,
+        resolved: false,
+      );
+    await openDiagnostics(tester, api);
+    expect(find.text('Open Wireless debugging'), findsNothing);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.text('Wireless debugging is not advertising'), findsOneWidget);
+    expect(find.text('Open Wireless debugging'), findsOneWidget);
+    await tester.ensureVisible(find.text('Open Wireless debugging'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open Wireless debugging'));
+    await tester.pumpAndSettle();
+    expect(api.openWirelessSettingsCalls, 1);
+    api.report = DiscoveryReport(
+      coreVersion: 'test-core',
+      seen: 1,
+      resolved: true,
+      localPort: 12345,
+    );
+    await tester.drag(find.byType(ListView), const Offset(0, 800));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open Wireless debugging'), findsNothing);
+  });
+
+  testWidgets('ADB daemon status shows running and updates on resume', (
+    tester,
+  ) async {
+    final api = FakeDiscovery();
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    expect(find.text('ADB daemon · Running · port 23456'), findsOneWidget);
+    expect(api.adbdStatusCalls, greaterThan(0));
+    api.adbdStatusValue = AdbdStatus(
+      state: AdbdState.stopped,
+      port: 5555,
+      localTcp: true,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('ADB daemon · Not running'), findsOneWidget);
+    expect(
+      find.text('Saved local TCP endpoint did not respond.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('debugging discovery updates the ADB daemon status', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..adbdStatusValue = AdbdStatus(state: AdbdState.unknown, localTcp: false);
+    await openDiagnostics(tester, api);
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('ADB daemon · Running · port 12345'), findsOneWidget);
+    await tester.tap(find.text('Open diagnostics'));
+    await tester.pumpAndSettle();
+    api.report = DiscoveryReport(
+      coreVersion: 'test-core',
+      seen: 0,
+      resolved: false,
+    );
+    await tester.tap(find.text('Check debugging discovery'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView), const Offset(0, -400));
+    await tester.pumpAndSettle();
+    expect(find.text('ADB daemon · Not running'), findsOneWidget);
+  });
+
+  testWidgets('settings shows the wireless debugging prompt', (tester) async {
+    final api = FakeDiscovery()
+      ..wirelessState = WirelessDebuggingState.disabled;
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    expect(find.text('Wireless debugging is off'), findsOneWidget);
+    expect(find.text('Open Wireless debugging'), findsOneWidget);
+  });
+
+  testWidgets('working tcpip suppresses the wireless debugging prompt', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()
+      ..wirelessState = WirelessDebuggingState.disabled
+      ..adbdStatusValue = AdbdStatus(
+        state: AdbdState.running,
+        port: 5555,
+        localTcp: true,
+      );
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    expect(find.text('Wireless debugging is off'), findsNothing);
+    expect(find.text('Open Wireless debugging'), findsNothing);
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open Wireless debugging'), findsNothing);
+    await tester.tap(find.text('Diagnostics'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open Wireless debugging'), findsNothing);
+
+    api.adbdStatusValue = AdbdStatus(
+      state: AdbdState.stopped,
+      port: 5555,
+      localTcp: true,
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Home'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byTooltip('Refresh ADB daemon status'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Refresh ADB daemon status'));
+    await tester.pumpAndSettle();
+    expect(find.text('Wireless debugging is off'), findsOneWidget);
+    expect(find.text('Open Wireless debugging'), findsOneWidget);
+  });
+
+  testWidgets(
+    'missing wireless advertisements do not prompt while tcpip works',
+    (tester) async {
+      final api = FakeDiscovery()
+        ..adbdStatusValue = AdbdStatus(
+          state: AdbdState.running,
+          port: 5555,
+          localTcp: true,
+        )
+        ..report = DiscoveryReport(
+          coreVersion: 'test-core',
+          seen: 0,
+          resolved: false,
+        );
+      await openDiagnostics(tester, api);
+      await tester.tap(find.text('Check debugging discovery'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('No service seen.'), findsOneWidget);
+      expect(find.text('Wireless debugging is not advertising'), findsNothing);
+      expect(find.text('Open Wireless debugging'), findsNothing);
+    },
+  );
 
   testWidgets('enrollment QR deep link enrolls and opens settings', (
     tester,

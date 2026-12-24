@@ -17,6 +17,14 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun localAdbdPort(context: Context): Int? {
+    val file = File(context.filesDir, "local-adbd-port")
+    if (!file.isFile) return null
+    val text = runCatching { file.readText().trim() }.getOrNull()
+    val port = text?.toIntOrNull()
+    return port?.takeIf { it in 1..65535 }
+}
+
 /** Revalidates a fresh local adbd endpoint through NSD for every stream. */
 internal class LocalDebuggingConnector(private val context: Context) : LocalAdbConnector {
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -62,14 +70,6 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
         }
     }
 
-    private fun loopbackPort(): Int? {
-        val file = File(context.filesDir, "local-adbd-port")
-        if (!file.isFile) return null
-        val text = runCatching { file.readText().trim() }.getOrNull()
-        val port = text?.toIntOrNull()
-        return port?.takeIf { it in 1..65535 }
-    }
-
     private fun connectLoopback(port: Int): Int {
         val socket = Socket(Proxy.NO_PROXY)
         return try {
@@ -87,7 +87,7 @@ internal class LocalDebuggingConnector(private val context: Context) : LocalAdbC
     }
 
     override fun openLocalAdb(): Int {
-        val port = loopbackPort()
+        val port = localAdbdPort(context)
         if (port != null) {
             val local = connectLoopback(port)
             if (local >= 0) return local

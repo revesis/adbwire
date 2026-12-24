@@ -178,3 +178,104 @@ exit 7
         ]
     );
 }
+
+#[test]
+fn bridge_profile_loads_relative_paths() {
+    let temporary = tempdir().unwrap();
+    let root = temporary.path();
+    let identity_dir = root.join("identity");
+    adbwire_identity::init(&identity_dir, Role::Bridge).unwrap();
+    let der = adbwire_identity::load_pkcs8(&identity_dir, Role::Bridge).unwrap();
+    let key = KeyPair::from_pkcs8_der_and_sign_algo(
+        &PrivatePkcs8KeyDer::from(der.as_slice()),
+        &PKCS_ED25519,
+    )
+    .unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Ephemeral test root");
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate_for(&PKCS_ED25519).unwrap())
+        .unwrap();
+    let mut params = CertificateParams::new(vec!["relay.test".into()]).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "relay.test");
+    params.extended_key_usages = vec![Usage::ClientAuth];
+    let cert = params.signed_by(&key, &ca).unwrap().der().clone();
+    fs::write(root.join("bridge.der"), cert.as_ref()).unwrap();
+    fs::write(root.join("ca.der"), ca.der().as_ref()).unwrap();
+
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    fs::write(
+        root.join("bridge.toml"),
+        format!(
+            "version = 1\n[bridge]\nrelay = \"127.0.0.1:9\"\nbind = \"127.0.0.1\"\nfirst_port = {port}\n[transport]\nmode = \"tcp\"\n"
+        ),
+    )
+    .unwrap();
+    let data_dir = root.join("bridge-data");
+    let pin = "aa".repeat(44);
+    let device_id = "11".repeat(32);
+    let profiles = root.join("profiles");
+    fs::create_dir(&profiles).unwrap();
+    let profile = profiles.join("bridge-profile.json");
+    fs::write(
+        &profile,
+        serde_json::json!({
+            "config": "../bridge.toml",
+            "data_dir": "../bridge-data",
+            "identity_dir": "../identity",
+            "certificate": "../bridge.der",
+            "root": "../ca.der",
+            "relay_server_name": "relay.test",
+            "relay_pin": pin,
+            "device_id": device_id,
+            "device_pin": pin,
+            "device_server_name": "relay.test",
+            "port": port
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_adbwire"))
+            .args(["bridge", "--profile"])
+            .arg(&profile)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(child.0.try_wait().unwrap().is_none(), "bridge exited early");
+        if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "profile bridge did not bind loopback port"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(child);
+
+    let devices = Command::new(env!("CARGO_BIN_EXE_adbwire"))
+        .args(["devices", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(devices.status.success());
+    let devices_json: serde_json::Value = serde_json::from_slice(&devices.stdout).unwrap();
+    assert_eq!(devices_json["devices"][0]["alias"], "device");
+    assert_eq!(
+        devices_json["devices"][0]["endpoint"],
+        format!("127.0.0.1:{port}")
+    );
+}

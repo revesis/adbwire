@@ -98,6 +98,10 @@ class _DiscoveryPageState extends State<DiscoveryPage>
   int foreground = 0;
   bool pausedSinceCheck = false;
   int networkEpoch = 0;
+  WirelessDebuggingState wirelessState = WirelessDebuggingState.unknown;
+  AdbdStatus? adbdStatus;
+  bool wirelessDiscoveryMissed = false;
+  bool openedWirelessSettings = false;
   static const networkBudget = Duration(seconds: 2);
   static const discoveryBudget = Duration(seconds: 7);
 
@@ -111,6 +115,8 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     refreshNetwork();
     refreshApproval();
     refreshPendingEnrollmentLink();
+    refreshWirelessDebuggingState();
+    refreshAdbdStatus();
   }
 
   @override
@@ -128,6 +134,8 @@ class _DiscoveryPageState extends State<DiscoveryPage>
       refreshNetwork();
       refreshApproval();
       refreshPendingEnrollmentLink();
+      refreshWirelessDebuggingState(fromResume: true);
+      refreshAdbdStatus();
     } else if (state == AppLifecycleState.paused) {
       foreground++;
       revision++;
@@ -226,6 +234,107 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     await refreshApproval();
   }
 
+  Future<void> refreshWirelessDebuggingState({bool fromResume = false}) async {
+    final previous = wirelessState;
+    final returnedFromSettings = fromResume && openedWirelessSettings;
+    WirelessDebuggingState next;
+    try {
+      next = await widget.api.wirelessDebuggingState();
+    } catch (_) {
+      next = WirelessDebuggingState.unknown;
+    }
+    if (!mounted) return;
+    setState(() {
+      wirelessState = next;
+      if (next == WirelessDebuggingState.enabled &&
+          (returnedFromSettings ||
+              previous != WirelessDebuggingState.enabled)) {
+        wirelessDiscoveryMissed = false;
+      }
+    });
+    if (returnedFromSettings) {
+      openedWirelessSettings = false;
+      final message = switch (next) {
+        WirelessDebuggingState.enabled => 'Wireless debugging is on. Restart the device agent if it is not reconnecting.',
+        WirelessDebuggingState.disabled => 'Wireless debugging is still off.',
+        WirelessDebuggingState.unknown =>
+          'Could not confirm Wireless debugging state.',
+      };
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Future<void> refreshAdbdStatus() async {
+    AdbdStatus next;
+    try {
+      next = await widget.api.adbdStatus();
+    } catch (_) {
+      next = AdbdStatus(state: AdbdState.unknown, localTcp: false);
+    }
+    if (!mounted) return;
+    setState(() => adbdStatus = next);
+  }
+
+  Future<void> checkAdbdStatus() async {
+    if (busy) return;
+    await refreshAdbdStatus();
+    if (!mounted || busy) return;
+    if (adbdStatus?.localTcp == true ||
+        wirelessState == WirelessDebuggingState.disabled) {
+      return;
+    }
+    await run(false);
+  }
+
+  Widget adbdStatusTile() => AdbdStatusTile(
+    status: adbdStatus,
+    busy: busy,
+    onRefresh: () {
+      checkAdbdStatus();
+    },
+  );
+
+  Future<void> openWirelessDebuggingSettings() async {
+    bool opened = false;
+    try {
+      opened = await widget.api.openWirelessDebuggingSettings();
+    } catch (_) {
+      opened = false;
+    }
+    if (!mounted) return;
+    if (opened) {
+      openedWirelessSettings = true;
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not open Wireless debugging settings. Open Developer options manually.',
+          ),
+        ),
+      );
+    }
+  }
+
+  bool get tcpipWorking =>
+      adbdStatus?.state == AdbdState.running && adbdStatus?.localTcp == true;
+
+  bool get showWirelessGuidance =>
+      !tcpipWorking &&
+      (wirelessState == WirelessDebuggingState.disabled ||
+          wirelessDiscoveryMissed);
+
+  Widget? wirelessPrompt() {
+    if (!showWirelessGuidance) return null;
+    return WirelessDebuggingPrompt(
+      disabled: wirelessState == WirelessDebuggingState.disabled,
+      discoveryMissed: wirelessDiscoveryMissed,
+      onOpenSettings: () {
+        openWirelessDebuggingSettings();
+      },
+    );
+  }
+
   Future<void> refreshNetwork() async {
     final request = ++revision;
     try {
@@ -243,11 +352,14 @@ class _DiscoveryPageState extends State<DiscoveryPage>
       return;
     }
     revision++;
+    final networkChanged =
+        snapshot == null || network?.generation != snapshot.generation;
     setState(() {
-      if (snapshot == null || network?.generation != snapshot.generation) {
+      if (networkChanged) {
         networkEpoch++;
         resetTcp();
         lastDebug = null;
+        wirelessDiscoveryMissed = false;
         if (result != 'Not tested') {
           result = snapshot == null
               ? 'Network unavailable. Check again.'
@@ -259,6 +371,10 @@ class _DiscoveryPageState extends State<DiscoveryPage>
       network = snapshot;
       unavailable = snapshot == null;
     });
+    if (networkChanged) {
+      refreshWirelessDebuggingState();
+      refreshAdbdStatus();
+    }
   }
 
   String get networkLabel {
@@ -375,10 +491,12 @@ class _DiscoveryPageState extends State<DiscoveryPage>
     String message;
     String summary = 'Check failed';
     int? matched;
+    int? reportSeen;
     try {
       final report = await widget.api
           .discover(pairing)
           .timeout(discoveryBudget);
+      reportSeen = report.seen;
       final port = report.localPort;
       if (!pairing &&
           report.seen == 1 &&
@@ -418,9 +536,22 @@ class _DiscoveryPageState extends State<DiscoveryPage>
       if (networkEpoch == startingNetwork && network != null) {
         debugPort = matched;
         result = message;
-        if (!pairing) lastDebug = summary;
+        if (!pairing) {
+          lastDebug = summary;
+          if (reportSeen != null) wirelessDiscoveryMissed = reportSeen == 0;
+          if (reportSeen == 0 && adbdStatus?.localTcp != true) {
+            adbdStatus = AdbdStatus(state: AdbdState.stopped, localTcp: false);
+          } else if (matched != null) {
+            adbdStatus = AdbdStatus(
+              state: AdbdState.running,
+              port: matched,
+              localTcp: false,
+            );
+          }
+        }
       }
     });
+    if (!pairing && reportSeen == 0) refreshWirelessDebuggingState();
   }
 
   Widget networkTile() => Card(
@@ -464,6 +595,10 @@ class _DiscoveryPageState extends State<DiscoveryPage>
         onPressed: busy ? null : () => run(true),
         child: const Text('Check pairing discovery'),
       ),
+      if (wirelessPrompt() case final prompt?) ...[
+        const SizedBox(height: 12),
+        prompt,
+      ],
       const SizedBox(height: 12),
       Card(
         child: Column(
@@ -619,6 +754,8 @@ class _DiscoveryPageState extends State<DiscoveryPage>
                       network: networkTile(),
                       summary: lastDebug ?? 'Not checked on this network',
                       open: openDiagnostics,
+                      wirelessPrompt: wirelessPrompt(),
+                      adbdStatus: adbdStatusTile(),
                     ),
                     1 => DevicesPanel(api: widget.api),
                     _ => SettingsPanel(
@@ -626,6 +763,7 @@ class _DiscoveryPageState extends State<DiscoveryPage>
                       onMode: widget.onMode,
                       open: openDiagnostics,
                       api: widget.api,
+                      wirelessPrompt: wirelessPrompt(),
                     ),
                   },
             bottomNavigationBar: diagnostics

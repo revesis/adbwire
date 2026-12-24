@@ -81,6 +81,17 @@ class TimerSnapshot {
 
 enum LinkType { offline, wifi, cellular, ethernet, vpn, other }
 
+enum WirelessDebuggingState { enabled, disabled, unknown }
+
+enum AdbdState { running, stopped, unknown }
+
+class AdbdStatus {
+  AdbdStatus({required this.state, this.port, required this.localTcp});
+  AdbdState state;
+  int? port;
+  bool localTcp;
+}
+
 class NetworkSnapshot {
   NetworkSnapshot({
     required this.link,
@@ -144,6 +155,10 @@ abstract class DiscoveryApi {
   bool approveDeviceAgentHost();
   bool denyDeviceAgentHost();
   NetworkSnapshot networkSnapshot();
+  WirelessDebuggingState wirelessDebuggingState();
+  bool openWirelessDebuggingSettings();
+  @async
+  AdbdStatus adbdStatus();
   String readTheme();
   void saveTheme(String mode);
   String buildInfo();

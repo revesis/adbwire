@@ -150,6 +150,10 @@ enum TimerReason {
 
 enum LinkType { offline, wifi, cellular, ethernet, vpn, other }
 
+enum WirelessDebuggingState { enabled, disabled, unknown }
+
+enum AdbdState { running, stopped, unknown }
+
 class DiscoveryReport {
   DiscoveryReport({
     required this.coreVersion,
@@ -317,6 +321,56 @@ class TimerSnapshot {
   }
 }
 
+class AdbdStatus {
+  AdbdStatus({required this.state, this.port, required this.localTcp});
+
+  AdbdState state;
+
+  int? port;
+
+  bool localTcp;
+
+  List<Object?> _toList() {
+    return <Object?>[state, port, localTcp];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static AdbdStatus decode(Object result) {
+    result as List<Object?>;
+    return AdbdStatus(
+      state: result[0]! as AdbdState,
+      port: result[1] as int?,
+      localTcp: result[2]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! AdbdStatus || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(state, other.state) &&
+        _deepEquals(port, other.port) &&
+        _deepEquals(localTcp, other.localTcp);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'AdbdStatus(state: $state, port: $port, localTcp: $localTcp)';
+  }
+}
+
 class NetworkSnapshot {
   NetworkSnapshot({
     required this.link,
@@ -411,17 +465,26 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is LinkType) {
       buffer.putUint8(134);
       writeValue(buffer, value.index);
-    } else if (value is DiscoveryReport) {
+    } else if (value is WirelessDebuggingState) {
       buffer.putUint8(135);
-      writeValue(buffer, value.encode());
-    } else if (value is DemoSnapshot) {
+      writeValue(buffer, value.index);
+    } else if (value is AdbdState) {
       buffer.putUint8(136);
-      writeValue(buffer, value.encode());
-    } else if (value is TimerSnapshot) {
+      writeValue(buffer, value.index);
+    } else if (value is DiscoveryReport) {
       buffer.putUint8(137);
       writeValue(buffer, value.encode());
-    } else if (value is NetworkSnapshot) {
+    } else if (value is DemoSnapshot) {
       buffer.putUint8(138);
+      writeValue(buffer, value.encode());
+    } else if (value is TimerSnapshot) {
+      buffer.putUint8(139);
+      writeValue(buffer, value.encode());
+    } else if (value is AdbdStatus) {
+      buffer.putUint8(140);
+      writeValue(buffer, value.encode());
+    } else if (value is NetworkSnapshot) {
+      buffer.putUint8(141);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -450,12 +513,20 @@ class _PigeonCodec extends StandardMessageCodec {
         final value = readValue(buffer) as int?;
         return value == null ? null : LinkType.values[value];
       case 135:
-        return DiscoveryReport.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : WirelessDebuggingState.values[value];
       case 136:
-        return DemoSnapshot.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : AdbdState.values[value];
       case 137:
-        return TimerSnapshot.decode(readValue(buffer)!);
+        return DiscoveryReport.decode(readValue(buffer)!);
       case 138:
+        return DemoSnapshot.decode(readValue(buffer)!);
+      case 139:
+        return TimerSnapshot.decode(readValue(buffer)!);
+      case 140:
+        return AdbdStatus.decode(readValue(buffer)!);
+      case 141:
         return NetworkSnapshot.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -928,6 +999,60 @@ class DiscoveryApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as NetworkSnapshot;
+  }
+
+  Future<WirelessDebuggingState> wirelessDebuggingState() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.wirelessDebuggingState$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as WirelessDebuggingState;
+  }
+
+  Future<bool> openWirelessDebuggingSettings() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.openWirelessDebuggingSettings$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as bool;
+  }
+
+  Future<AdbdStatus> adbdStatus() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.adbdStatus$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as AdbdStatus;
   }
 
   Future<String> readTheme() async {

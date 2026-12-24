@@ -486,3 +486,46 @@ fn reclaims_a_stale_socket_but_not_a_live_one() {
     let _server = start(root);
     assert_eq!(status(root)["status"]["starts"], 1);
 }
+
+#[test]
+fn server_profile_starts_relay_from_relative_paths() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let _ = relay_material(root);
+    fs::copy(SERVER, root.join("server.toml")).unwrap();
+    let profile = root.join("server-profile.json");
+    fs::write(
+        &profile,
+        serde_json::json!({
+            "config": "server.toml",
+            "runtime_dir": "run",
+            "data_dir": "data",
+            "relay_bind": "127.0.0.1:0",
+            "identity_dir": "identity",
+            "relay_cert": "relay.der",
+            "relay_ca": "ca.der",
+            "relay_server_name": "relay.test"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Server(
+        Command::new(BIN)
+            .args(["server", "--profile"])
+            .arg(&profile)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(child.0.try_wait().unwrap().is_none(), "early server exit");
+        if root.join("run/admin.sock").exists() && status(root)["status"]["pid"] == child.0.id() {
+            assert_eq!(status(root)["status"]["relay_active"], true);
+            break;
+        }
+        assert!(Instant::now() < deadline, "startup timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(child);
+}

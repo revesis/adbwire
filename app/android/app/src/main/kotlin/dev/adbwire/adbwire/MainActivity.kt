@@ -8,11 +8,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.provider.Settings
 import android.net.Uri
 import android.os.SystemClock
 import android.system.Os
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -117,6 +122,61 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
         monitor.snapshot()
     } catch (_: SecurityException) {
         throw FlutterError("network-denied")
+    }
+
+    override fun wirelessDebuggingState(): WirelessDebuggingState = try {
+        when (Settings.Global.getInt(contentResolver, "adb_wifi_enabled", -1)) {
+            1 -> WirelessDebuggingState.ENABLED
+            0 -> WirelessDebuggingState.DISABLED
+            else -> WirelessDebuggingState.UNKNOWN
+        }
+    } catch (_: SecurityException) {
+        WirelessDebuggingState.UNKNOWN
+    }
+
+    override suspend fun adbdStatus(): AdbdStatus = withContext(Dispatchers.IO) {
+        val port = localAdbdPort(this@MainActivity)
+        if (port != null) {
+            val reachable = try {
+                Socket(Proxy.NO_PROXY).use { socket ->
+                    socket.tcpNoDelay = true
+                    socket.connect(
+                        InetSocketAddress(InetAddress.getLoopbackAddress(), port),
+                        400
+                    )
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+            return@withContext AdbdStatus(
+                if (reachable) AdbdState.RUNNING else AdbdState.STOPPED,
+                port.toLong(),
+                true
+            )
+        }
+        when (wirelessDebuggingState()) {
+            WirelessDebuggingState.DISABLED -> AdbdStatus(AdbdState.STOPPED, null, false)
+            WirelessDebuggingState.UNKNOWN -> AdbdStatus(AdbdState.UNKNOWN, null, false)
+            WirelessDebuggingState.ENABLED -> AdbdStatus(AdbdState.UNKNOWN, null, false)
+        }
+    }
+
+    override fun openWirelessDebuggingSettings(): Boolean {
+        val candidates = listOf(
+            Intent("android.settings.WIRELESS_DEBUGGING"),
+            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+        )
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                startActivity(intent)
+                return true
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: SecurityException) {
+            }
+        }
+        return false
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

@@ -7,6 +7,7 @@ use adbwire_transport::Endpoint;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Parser, Subcommand, ValueEnum};
 use rustls_pki_types::CertificateDer;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
     fs::File,
@@ -23,6 +24,96 @@ use std::{
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerProfile {
+    config: PathBuf,
+    #[serde(default)]
+    runtime_dir: Option<PathBuf>,
+    data_dir: PathBuf,
+    #[serde(default)]
+    relay_bind: Option<SocketAddr>,
+    #[serde(default)]
+    identity_dir: Option<PathBuf>,
+    #[serde(default)]
+    relay_cert: Option<PathBuf>,
+    #[serde(default)]
+    relay_ca: Option<PathBuf>,
+    #[serde(default)]
+    relay_server_name: Option<String>,
+    #[serde(default)]
+    allow_public: bool,
+    #[serde(default)]
+    pki_dir: Option<PathBuf>,
+    #[serde(default)]
+    enroll_bind: Option<SocketAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeProfile {
+    config: PathBuf,
+    data_dir: PathBuf,
+    identity_dir: PathBuf,
+    certificate: PathBuf,
+    root: PathBuf,
+    relay_server_name: String,
+    relay_pin: String,
+    device_id: String,
+    device_pin: String,
+    device_server_name: String,
+    #[serde(default = "default_alias")]
+    alias: String,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+fn default_alias() -> String {
+    "device".to_owned()
+}
+
+fn resolve_profile_path(base: &Path, path: PathBuf) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn required<T>(value: Option<T>, code: &'static str, name: &str) -> Result<T, Failure> {
+    value.ok_or_else(|| Failure(code, format!("{name} is required without --profile")))
+}
+
+fn load_profile<T: DeserializeOwned>(
+    path: &Path,
+    code: &'static str,
+) -> Result<(T, PathBuf), Failure> {
+    let metadata = std::fs::metadata(path).map_err(|e| Failure(code, e.to_string()))?;
+    if metadata.len() > 64 * 1024 {
+        return Err(Failure(code, "profile exceeds 64 KiB".into()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| Failure(code, e.to_string()))?;
+    let profile =
+        serde_json::from_slice(&bytes).map_err(|_| Failure(code, "invalid profile JSON".into()))?;
+    let absolute = std::path::absolute(path).map_err(|e| Failure(code, e.to_string()))?;
+    let base = absolute
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_path_buf();
+    Ok((profile, base))
 }
 
 #[derive(Subcommand)]
@@ -43,14 +134,17 @@ enum Command {
     },
     /// Start the local management service and optional loopback relay.
     Server {
+        /// JSON launch profile. Do not combine with explicit server options.
+        #[arg(long, short = 'p')]
+        profile: Option<PathBuf>,
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         /// Private socket directory. Defaults to $XDG_RUNTIME_DIR/adbwire.
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
         /// Private persistent directory for SQLite.
         #[arg(long)]
-        data_dir: PathBuf,
+        data_dir: Option<PathBuf>,
         /// Optional loopback address for the host relay listener.
         #[arg(long)]
         relay_bind: Option<SocketAddr>,
@@ -199,28 +293,31 @@ enum Command {
     },
     /// Run a loopback bridge endpoint with explicit development certificates.
     Bridge {
+        /// JSON launch profile. Do not combine with explicit bridge options.
+        #[arg(long, short = 'p')]
+        profile: Option<PathBuf>,
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         #[arg(long)]
-        data_dir: PathBuf,
+        data_dir: Option<PathBuf>,
         #[arg(long)]
-        identity_dir: PathBuf,
+        identity_dir: Option<PathBuf>,
         #[arg(long)]
-        certificate: PathBuf,
+        certificate: Option<PathBuf>,
         #[arg(long)]
-        root: PathBuf,
+        root: Option<PathBuf>,
         #[arg(long)]
-        relay_server_name: String,
+        relay_server_name: Option<String>,
         #[arg(long)]
-        relay_pin: String,
+        relay_pin: Option<String>,
         #[arg(long)]
-        device_id: String,
+        device_id: Option<String>,
         #[arg(long)]
-        device_pin: String,
+        device_pin: Option<String>,
         #[arg(long)]
-        device_server_name: String,
-        #[arg(long, default_value = "device")]
-        alias: String,
+        device_server_name: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
         #[arg(long)]
         port: Option<u16>,
     },
@@ -784,6 +881,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             Ok(())
         }
         Command::Server {
+            profile,
             config,
             runtime_dir,
             data_dir,
@@ -796,6 +894,76 @@ fn run(cmd: Command) -> Result<(), Failure> {
             pki_dir,
             enroll_bind,
         } => {
+            let (
+                config,
+                runtime_dir,
+                data_dir,
+                relay_bind,
+                identity_dir,
+                relay_cert,
+                relay_ca,
+                relay_server_name,
+                relay_allow_public,
+                pki_dir,
+                enroll_bind,
+            ) = if let Some(profile_path) = profile {
+                if config.is_some()
+                    || runtime_dir.is_some()
+                    || data_dir.is_some()
+                    || relay_bind.is_some()
+                    || identity_dir.is_some()
+                    || relay_cert.is_some()
+                    || relay_ca.is_some()
+                    || relay_server_name.is_some()
+                    || relay_allow_public
+                    || pki_dir.is_some()
+                    || enroll_bind.is_some()
+                {
+                    return Err(Failure(
+                        "server_args",
+                        "provide either --profile or explicit server options, not both".into(),
+                    ));
+                }
+                let (profile, base) =
+                    load_profile::<ServerProfile>(&profile_path, "server_profile")?;
+                (
+                    resolve_profile_path(&base, profile.config),
+                    profile
+                        .runtime_dir
+                        .map(|path| resolve_profile_path(&base, path)),
+                    resolve_profile_path(&base, profile.data_dir),
+                    profile.relay_bind,
+                    profile
+                        .identity_dir
+                        .map(|path| resolve_profile_path(&base, path)),
+                    profile
+                        .relay_cert
+                        .map(|path| resolve_profile_path(&base, path)),
+                    profile
+                        .relay_ca
+                        .map(|path| resolve_profile_path(&base, path)),
+                    profile.relay_server_name,
+                    profile.allow_public,
+                    profile
+                        .pki_dir
+                        .map(|path| resolve_profile_path(&base, path)),
+                    profile.enroll_bind,
+                )
+            } else {
+                (
+                    required(config, "server_args", "--config")?,
+                    runtime_dir,
+                    required(data_dir, "server_args", "--data-dir")?,
+                    relay_bind,
+                    identity_dir,
+                    relay_cert,
+                    relay_ca,
+                    relay_server_name,
+                    relay_allow_public,
+                    pki_dir,
+                    enroll_bind,
+                )
+            };
             let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
             let cfg = validate(file, Some(Role::Server))?;
             let config::Role::Server(server) = cfg.role else {
@@ -1355,6 +1523,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             Ok(())
         }
         Command::Bridge {
+            profile,
             config,
             data_dir,
             identity_dir,
@@ -1368,6 +1537,70 @@ fn run(cmd: Command) -> Result<(), Failure> {
             alias,
             port,
         } => {
+            let (
+                config,
+                data_dir,
+                identity_dir,
+                certificate,
+                root,
+                relay_server_name,
+                relay_pin,
+                device_id,
+                device_pin,
+                device_server_name,
+                alias,
+                port,
+            ) = if let Some(profile_path) = profile {
+                if config.is_some()
+                    || data_dir.is_some()
+                    || identity_dir.is_some()
+                    || certificate.is_some()
+                    || root.is_some()
+                    || relay_server_name.is_some()
+                    || relay_pin.is_some()
+                    || device_id.is_some()
+                    || device_pin.is_some()
+                    || device_server_name.is_some()
+                    || alias.is_some()
+                    || port.is_some()
+                {
+                    return Err(Failure(
+                        "bridge_args",
+                        "provide either --profile or explicit bridge options, not both".into(),
+                    ));
+                }
+                let (profile, base) =
+                    load_profile::<BridgeProfile>(&profile_path, "bridge_profile")?;
+                (
+                    resolve_profile_path(&base, profile.config),
+                    resolve_profile_path(&base, profile.data_dir),
+                    resolve_profile_path(&base, profile.identity_dir),
+                    resolve_profile_path(&base, profile.certificate),
+                    resolve_profile_path(&base, profile.root),
+                    profile.relay_server_name,
+                    profile.relay_pin,
+                    profile.device_id,
+                    profile.device_pin,
+                    profile.device_server_name,
+                    profile.alias,
+                    profile.port,
+                )
+            } else {
+                (
+                    required(config, "bridge_args", "--config")?,
+                    required(data_dir, "bridge_args", "--data-dir")?,
+                    required(identity_dir, "bridge_args", "--identity-dir")?,
+                    required(certificate, "bridge_args", "--certificate")?,
+                    required(root, "bridge_args", "--root")?,
+                    required(relay_server_name, "bridge_args", "--relay-server-name")?,
+                    required(relay_pin, "bridge_args", "--relay-pin")?,
+                    required(device_id, "bridge_args", "--device-id")?,
+                    required(device_pin, "bridge_args", "--device-pin")?,
+                    required(device_server_name, "bridge_args", "--device-server-name")?,
+                    alias.unwrap_or_else(default_alias),
+                    port,
+                )
+            };
             let file = File::open(config).map_err(|e| Failure("io", e.to_string()))?;
             let cfg = validate(file, Some(Role::Bridge))?;
             let config::Role::Bridge(bridge_config) = cfg.role else {
