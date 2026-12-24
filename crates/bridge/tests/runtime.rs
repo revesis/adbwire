@@ -1,4 +1,4 @@
-use adbwire_bridge::{BridgeRuntime, BridgeStore};
+use adbwire_bridge::{BridgeRuntime, BridgeStore, resolve_device_pin};
 use adbwire_identity::{self, Role};
 use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
@@ -128,7 +128,12 @@ impl Fixture {
             .create_invite(Enrollment::Device(device_id), 100, 60)
             .unwrap();
         registry
-            .redeem(&device_token, &device_member.spki(), 101)
+            .redeem_with_inner(
+                &device_token,
+                &device_member.spki(),
+                Some(&device_inner.spki()),
+                101,
+            )
             .unwrap();
         Self {
             base,
@@ -198,6 +203,10 @@ async fn bridge_forwards_local_connections_over_relay_and_end_to_end_tls() {
     let bridge_outer = fixture
         .bridge_member
         .endpoint(vec![fixture.ca.der().clone()], &fixture.relay_member.spki());
+    let resolved = resolve_device_pin(relay_address, &bridge_outer, fixture.device_id)
+        .await
+        .unwrap();
+    assert_eq!(resolved, fixture.device_inner.spki());
     let bridge_inner = fixture
         .bridge_member
         .endpoint(vec![fixture.ca.der().clone()], &fixture.device_inner.spki());

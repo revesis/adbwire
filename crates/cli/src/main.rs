@@ -1,4 +1,4 @@
-use adbwire_bridge::{BridgeRuntime, BridgeStore};
+use adbwire_bridge::{BridgeRuntime, BridgeStore, resolve_device_pin};
 use adbwire_config::{self as config, Config};
 use adbwire_identity as identity;
 use adbwire_pki::{Pki, UsageKind};
@@ -62,7 +62,8 @@ struct BridgeProfile {
     relay_server_name: String,
     relay_pin: String,
     device_id: String,
-    device_pin: String,
+    #[serde(default)]
+    device_pin: Option<String>,
     device_server_name: String,
     #[serde(default = "default_alias")]
     alias: String,
@@ -753,6 +754,7 @@ fn run_registry(command: RegistryCommand) -> Result<(), Failure> {
                             MemberKind::Device(device) => Some(encode_hex(device.as_bytes())),
                         };
                         json!({"peer_spki":encode_hex(&member.peer_spki),
+                            "inner_spki":member.inner_spki.as_ref().map(|pin| encode_hex(pin)),
                             "role":registry_role(member.kind),
                             "device_id":device,"revoked":member.revoked})
                     })
@@ -1595,7 +1597,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
                     required(relay_server_name, "bridge_args", "--relay-server-name")?,
                     required(relay_pin, "bridge_args", "--relay-pin")?,
                     required(device_id, "bridge_args", "--device-id")?,
-                    required(device_pin, "bridge_args", "--device-pin")?,
+                    device_pin,
                     required(device_server_name, "bridge_args", "--device-server-name")?,
                     alias.unwrap_or_else(default_alias),
                     port,
@@ -1609,9 +1611,6 @@ fn run(cmd: Command) -> Result<(), Failure> {
             let relay_pin = decode_hex(&relay_pin, 4096)
                 .filter(|bytes| !bytes.is_empty())
                 .ok_or_else(|| Failure("bridge_args", "relay pin must be hex encoded".into()))?;
-            let device_pin = decode_hex(&device_pin, 4096)
-                .filter(|bytes| !bytes.is_empty())
-                .ok_or_else(|| Failure("bridge_args", "device pin must be hex encoded".into()))?;
             let device_bytes = decode_hex(&device_id, 32)
                 .filter(|bytes| bytes.len() == 32)
                 .ok_or_else(|| {
@@ -1634,6 +1633,30 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 &relay_pin,
             )
             .map_err(|error| Failure("bridge", error.to_string()))?;
+            let relay_address = bridge_config
+                .relay
+                .to_socket_addrs()
+                .map_err(|e| Failure("bridge", e.to_string()))?
+                .next()
+                .ok_or_else(|| Failure("bridge", "relay address did not resolve".into()))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| Failure("bridge", e.to_string()))?;
+            let device_pin = match device_pin {
+                Some(pin) => decode_hex(&pin, 4096)
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| {
+                        Failure("bridge_args", "device pin must be hex encoded".into())
+                    })?,
+                None => runtime
+                    .block_on(resolve_device_pin(
+                        relay_address,
+                        &relay_endpoint,
+                        device_id,
+                    ))
+                    .map_err(|error| Failure(error.code(), error.to_string()))?,
+            };
             let device_endpoint = Endpoint::new(
                 identity::Role::Bridge,
                 &identity_dir,
@@ -1643,12 +1666,6 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 &device_pin,
             )
             .map_err(|error| Failure("bridge", error.to_string()))?;
-            let relay_address = bridge_config
-                .relay
-                .to_socket_addrs()
-                .map_err(|e| Failure("bridge", e.to_string()))?
-                .next()
-                .ok_or_else(|| Failure("bridge", "relay address did not resolve".into()))?;
             let mut store = BridgeStore::open(&data_dir)
                 .map_err(|error| Failure(error.code(), error.to_string()))?;
             let mapped = store
@@ -1663,7 +1680,7 @@ fn run(cmd: Command) -> Result<(), Failure> {
             let local = mapped
                 .local_addr()
                 .map_err(|e| Failure("bridge", e.to_string()))?;
-            let runtime = BridgeRuntime::from_endpoint(
+            let bridge_runtime = BridgeRuntime::from_endpoint(
                 mapped,
                 relay_address,
                 relay_endpoint,
@@ -1674,11 +1691,8 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 json!({"event":"bridge_ready","listen":local.to_string(),
                     "alias":alias,"device_id":encode_hex(device_id.as_bytes())})
             );
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| Failure("bridge", e.to_string()))?
-                .block_on(runtime.serve())
+            runtime
+                .block_on(bridge_runtime.serve())
                 .map_err(|e| Failure("bridge", e.to_string()))
         }
         Command::Config(ConfigCommand::Example { role }) => {

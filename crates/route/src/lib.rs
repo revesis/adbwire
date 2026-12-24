@@ -161,9 +161,11 @@ impl RouteRequest {
 pub enum WireRequest {
     Route(RouteRequest),
     Control(DeviceId),
+    DeviceInnerSpki(DeviceId),
 }
 
 const CONTROL_KIND: u8 = 3;
+const DEVICE_INNER_SPKI_KIND: u8 = 4;
 
 impl WireRequest {
     pub fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
@@ -173,6 +175,13 @@ impl WireRequest {
                 let mut bytes = [0u8; HEADER_LEN];
                 bytes[0] = VERSION;
                 bytes[1] = CONTROL_KIND;
+                bytes[2..34].copy_from_slice(device.as_bytes());
+                writer.write_all(&bytes)
+            }
+            Self::DeviceInnerSpki(device) => {
+                let mut bytes = [0u8; HEADER_LEN];
+                bytes[0] = VERSION;
+                bytes[1] = DEVICE_INNER_SPKI_KIND;
                 bytes[2..34].copy_from_slice(device.as_bytes());
                 writer.write_all(&bytes)
             }
@@ -201,13 +210,18 @@ impl WireRequest {
         if bytes[0] != VERSION {
             return Err(Error::Version);
         }
-        if bytes[1] == CONTROL_KIND {
+        if bytes[1] == CONTROL_KIND || bytes[1] == DEVICE_INNER_SPKI_KIND {
             if bytes[34..42].iter().any(|byte| *byte != 0) {
                 return Err(Error::InvalidRequest);
             }
             let mut device = [0u8; 32];
             device.copy_from_slice(&bytes[2..34]);
-            return Ok(Self::Control(DeviceId::from_bytes(device)?));
+            let device = DeviceId::from_bytes(device)?;
+            return Ok(if bytes[1] == CONTROL_KIND {
+                Self::Control(device)
+            } else {
+                Self::DeviceInnerSpki(device)
+            });
         }
         Ok(Self::Route(RouteRequest::decode(bytes)?))
     }
@@ -301,6 +315,18 @@ impl Membership {
         match kind {
             MemberKind::Device(id) if *id == device => Ok(()),
             _ => Err(Error::Forbidden),
+        }
+    }
+
+    pub fn admit_bridge(&self, peer_spki: &[u8]) -> Result<(), Error> {
+        let (_, kind) = self
+            .entries
+            .iter()
+            .find(|(pin, _)| pin.as_slice() == peer_spki)
+            .ok_or(Error::NotMember)?;
+        match kind {
+            MemberKind::Bridge => Ok(()),
+            MemberKind::Device(_) => Err(Error::Forbidden),
         }
     }
 

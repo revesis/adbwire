@@ -1,7 +1,7 @@
 //! Persistent bridge device mappings and local loopback ADB endpoints.
 //! No relay connection, ADB protocol handling or Android integration.
 pub use adbwire_route::DeviceId as BridgeDeviceId;
-use adbwire_route::{DeviceId, RouteRequest, StreamId};
+use adbwire_route::{DeviceId, RouteRequest, StreamId, WireRequest};
 use adbwire_transport::Endpoint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rustix::process::geteuid;
@@ -17,7 +17,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -51,6 +55,8 @@ pub enum Error {
     Timeout,
     #[error("bridge stream identifier exhausted")]
     Stream,
+    #[error("device inner pin is unavailable from the relay")]
+    DevicePinUnavailable,
 }
 
 impl Error {
@@ -68,6 +74,7 @@ impl Error {
             Self::NotFound => "bridge_not_found",
             Self::Io(_) => "bridge_io",
             Self::Transport(_) | Self::Timeout | Self::Stream => "bridge_relay",
+            Self::DevicePinUnavailable => "bridge_device_pin",
             Self::Route(_) => "bridge_route",
         }
     }
@@ -460,6 +467,37 @@ impl BridgeRuntime {
             });
         }
     }
+}
+
+/// Fetch the enrolled device's inner TLS SPKI from the relay using the
+/// authenticated bridge membership identity. A missing legacy record fails
+/// closed with `DevicePinUnavailable`; the relay never accepts a caller pin.
+pub async fn resolve_device_pin(
+    relay_addr: SocketAddr,
+    relay_endpoint: &Endpoint,
+    device_id: DeviceId,
+) -> Result<Vec<u8>, Error> {
+    let exchange = async {
+        let stream = TcpStream::connect(relay_addr).await?;
+        let mut outer = relay_endpoint.connect_async(stream).await?;
+        WireRequest::DeviceInnerSpki(device_id)
+            .write_to_async(&mut outer)
+            .await?;
+        outer.flush().await?;
+        let mut header = [0u8; 2];
+        outer.read_exact(&mut header).await?;
+        let length = usize::from(u16::from_be_bytes(header));
+        if length == 0 || length > 4096 {
+            return Err(Error::DevicePinUnavailable);
+        }
+        let mut pin = vec![0u8; length];
+        outer.read_exact(&mut pin).await?;
+        let _ = outer.close().await;
+        Ok(pin)
+    };
+    timeout(Duration::from_secs(5), exchange)
+        .await
+        .map_err(|_| Error::Timeout)?
 }
 
 async fn forward(

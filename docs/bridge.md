@@ -33,6 +33,8 @@ adbwire bridge --config bridge.toml \
 
 It uses the bridge config's loopback bind and first_port, persists the mapping, resolves the configured relay address once and emits a JSON `bridge_ready` event on stderr before serving local connections. Certificate files and pins are explicit development inputs, not enrollment. The local listener is always loopback.
 
+`device_pin` is optional. When omitted from the CLI/profile, the bridge connects to the relay using its authenticated membership endpoint and sends the kind 4 `WireRequest::DeviceInnerSpki(device_id)` lookup, fetching the inner server SPKI that the server stored during device enrollment. A relay without that record returns a zero length and the bridge exits with `bridge_device_pin`; it never guesses or accepts an unregistered pin. Supplying `device_pin` remains supported for offline tests and pinned profiles.
+
 Use `--profile` (or `-p`) to load the same launch inputs from a JSON file:
 
 ~~~sh
@@ -49,12 +51,11 @@ adbwire bridge --profile bridge-profile.json
   "relay_server_name": "relay.example.org",
   "relay_pin": "HEX",
   "device_id": "HEX64",
-  "device_pin": "HEX",
   "device_server_name": "device.public.test",
   "alias": "phone"
 }
 ~~~
 
-Relative paths resolve against the profile file's directory; `alias` defaults to `device` and `port` is optional. The profile is bounded to 64 KiB and rejects unknown fields. It holds paths and public pin/identifier values only; private keys remain in the identity directory. Do not combine `--profile` with explicit bridge launch flags.
+Relative paths resolve against the profile file's directory; `alias` defaults to `device`, `port` and `device_pin` are optional. The profile is bounded to 64 KiB and rejects unknown fields. It holds paths and public pin/identifier values only; private keys remain in the identity directory. Do not combine `--profile` with explicit bridge launch flags.
 
-Run `cargo test --locked -p adbwire-bridge`. Host tests verify persistence across reopen, stable port reuse, occupied existing-port refusal without remapping, alias uniqueness and rename, requested-port conflicts, storage permissions and non-loopback rejection. A second test runs the bridge against the loopback relay and a device test agent, forwards two local loopback connections over separate routes, completes inner mutual TLS and exchanges binary payloads in both directions. Tests bind only loopback ports and do not touch ADB or a real device.
+Run `cargo test --locked -p adbwire-bridge`. Host tests verify persistence across reopen, stable port reuse, occupied existing-port refusal without remapping, alias uniqueness and rename, requested-port conflicts, storage permissions and non-loopback rejection. Another test fetches the device inner pin from the loopback relay's registry and verifies that the bridge resolves it before forwarding. A further test runs the bridge against the loopback relay and a device test agent, forwards two local loopback connections over separate routes, completes inner mutual TLS and exchanges binary payloads in both directions. Tests bind only loopback ports and do not touch ADB or a real device.

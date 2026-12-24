@@ -1,7 +1,7 @@
 use adbwire_identity::{self, Role};
 use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
-use adbwire_route::{DeviceId, RouteRequest, StreamId};
+use adbwire_route::{DeviceId, RouteRequest, StreamId, WireRequest};
 use adbwire_transport::Endpoint;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
@@ -126,7 +126,12 @@ impl Fixture {
             .create_invite(Enrollment::Device(device_id), 100, 60)
             .unwrap();
         registry
-            .redeem(&device_token, &device_member.spki(), 101)
+            .redeem_with_inner(
+                &device_token,
+                &device_member.spki(),
+                Some(&device_inner.spki()),
+                101,
+            )
             .unwrap();
         Self {
             _directory: directory,
@@ -325,6 +330,56 @@ async fn revocation_closes_active_route_and_blocks_new_members() {
     .await
     .expect("rejected member handshake did not finish");
     assert!(rejected.is_err());
+
+    serve_task.abort();
+    let _ = serve_task.await;
+}
+
+#[tokio::test]
+async fn bridge_can_fetch_device_inner_pin_from_registry() {
+    let fixture = Fixture::new();
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fixture.relay_endpoint(),
+        fixture.registry.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await
+    .unwrap();
+    let address = relay.local_addr().unwrap();
+    let serve_task = tokio::spawn(relay.serve());
+
+    let stream = TcpStream::connect(address).await.unwrap();
+    let bridge_outer = outer_endpoint(&fixture, &fixture.bridge_member);
+    let mut outer = bridge_outer.connect_async(stream).await.unwrap();
+    WireRequest::DeviceInnerSpki(fixture.device_id)
+        .write_to_async(&mut outer)
+        .await
+        .unwrap();
+    outer.flush().await.unwrap();
+    let mut header = [0u8; 2];
+    timeout(Duration::from_secs(2), outer.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    let length = usize::from(u16::from_be_bytes(header));
+    let mut pin = vec![0u8; length];
+    timeout(Duration::from_secs(2), outer.read_exact(&mut pin))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pin, fixture.device_inner.spki());
+
+    let stream = TcpStream::connect(address).await.unwrap();
+    let device_outer = outer_endpoint(&fixture, &fixture.device_member);
+    let mut outer = device_outer.connect_async(stream).await.unwrap();
+    WireRequest::DeviceInnerSpki(fixture.device_id)
+        .write_to_async(&mut outer)
+        .await
+        .unwrap();
+    outer.flush().await.unwrap();
+    let denied = timeout(Duration::from_secs(2), outer.read_exact(&mut header)).await;
+    assert!(matches!(denied, Ok(Err(_))));
 
     serve_task.abort();
     let _ = serve_task.await;

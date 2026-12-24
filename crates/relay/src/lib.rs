@@ -281,6 +281,22 @@ async fn handle_leg(
             });
             return Ok(());
         }
+        WireRequest::DeviceInnerSpki(device) => {
+            membership.admit_bridge(&peer_spki)?;
+            let inner = {
+                let registry = registry.lock().map_err(|_| Error::State)?;
+                registry.device_inner_spki(device)?
+            };
+            let bytes = inner.unwrap_or_default();
+            let len = u16::try_from(bytes.len()).map_err(|_| Error::State)?;
+            channel.write_all(&len.to_be_bytes()).await?;
+            if !bytes.is_empty() {
+                channel.write_all(&bytes).await?;
+            }
+            channel.flush().await?;
+            let _ = channel.close().await;
+            return Ok(());
+        }
         WireRequest::Route(request) => {
             membership.admit(&peer_spki, request)?;
             request

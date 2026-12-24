@@ -270,6 +270,7 @@ fn handle_registry_request(
                                 MemberKind::Device(_) => "device",
                             };
                             json!({"peer_spki":encode_hex(&member.peer_spki),
+                                "inner_spki":member.inner_spki.as_ref().map(|pin| encode_hex(pin)),
                                 "role":role,"device_id":device,"revoked":member.revoked})
                         })
                         .collect();
@@ -365,7 +366,7 @@ fn handle_registry_request(
                 let mut registry = registry
                     .lock()
                     .map_err(|_| io::Error::other("registry state"))?;
-                registry.redeem(&token, &membership.spki, now)
+                registry.redeem_with_inner(&token, &membership.spki, Some(&inner.spki), now)
             };
             if let Err(error) = redeemed {
                 return serde_json::to_vec(&registry_error(error)).map_err(io::Error::other);

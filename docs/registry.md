@@ -8,12 +8,12 @@
 
 Two tables are stored:
 
-- `members` keeps the peer's complete DER SubjectPublicKeyInfo, member kind, optional device identifier and a revoked flag. The peer public key is the primary key; device identifiers are unique across device members, including revoked records.
+- `members` keeps the peer's complete DER SubjectPublicKeyInfo, member kind, optional device identifier, revoked flag and, for device members, the optional inner TLS server SPKI. The peer public key is the primary key; device identifiers are unique across device members, including revoked records.
 - `invites` keeps only a SHA-256 hash of a 32-byte random enrollment token, the intended member kind, optional device identifier and an exclusive expiry time. The raw bearer token is returned once to the caller and is never written to the database, logs or error messages.
 
 ## Invitations and admission
 
-`Registry::create_invite` accepts `Enrollment::Bridge` or `Enrollment::Device(DeviceId)`, a caller-supplied Unix timestamp in seconds and a lifetime from 1 through 600 seconds. `Registry::redeem` runs an immediate SQLite transaction: it rejects missing, expired or reused invitations, existing active members, previously revoked peers and duplicate device identifiers, then inserts the member and deletes the invitation atomically. A failed redemption does not partially register a member or consume the invitation.
+`Registry::create_invite` accepts `Enrollment::Bridge` or `Enrollment::Device(DeviceId)`, a caller-supplied Unix timestamp in seconds and a lifetime from 1 through 600 seconds. `Registry::redeem` (or `redeem_with_inner` for device enrollment) runs an immediate SQLite transaction: it rejects missing, expired or reused invitations, existing active members, previously revoked peers and duplicate device identifiers, then inserts the member and deletes the invitation atomically. A failed redemption does not partially register a member or consume the invitation. Device enrollment stores the issued inner server SPKI returned by the PKI; legacy device rows may have none and fail closed when a bridge asks for it. Existing databases are migrated by adding the nullable `inner_spki` column.
 
 `Registry::revoke` marks a registered peer revoked while retaining its record. `Registry::membership` builds an `adbwire_route::Membership` allowlist from active records only, so revoked and unregistered peers are excluded from the next allowlist supplied to `Endpoint::new_with_peers` or `Endpoint::accept_async_with_peers`. `revision` increments on successful redemption and effective revocation so a running loopback relay can detect changes. `members` lists active and revoked records. `prune_expired` removes expired invitations.
 

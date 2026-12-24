@@ -4,7 +4,7 @@
 
 ## Request header
 
-Wire messages are fixed 42-byte headers. Kinds 1 and 2 are bridge/device route requests. Kind 3 is an authenticated device control registration containing only the nonzero device identifier and a zero stream field; `WireRequest` encodes and decodes all three. `Membership::admit_control` permits it only for the registered device pin.
+Wire messages are fixed 42-byte headers. Kinds 1 and 2 are bridge/device route requests. Kind 3 is an authenticated device control registration containing only the nonzero device identifier and a zero stream field. Kind 4 is an authenticated bridge lookup for a device member's persisted inner server SPKI, also carrying only the device identifier and a zero stream field; `WireRequest` encodes and decodes all four. `Membership::admit_control` permits kind 3 only for the registered device pin, and `Membership::admit_bridge` permits kind 4 only for an active bridge member. The relay replies to kind 4 with a two-byte big-endian length and the SPKI bytes, or a zero length when no inner SPKI is recorded, then closes the connection.
 
 Each leg begins with a fixed 42-byte routing header:
 

@@ -77,6 +77,7 @@ pub struct Member {
     pub peer_spki: Vec<u8>,
     pub kind: MemberKind,
     pub revoked: bool,
+    pub inner_spki: Option<Vec<u8>>,
 }
 
 /// Short-lived bearer credential. It is returned once and stored only as a hash.
@@ -145,6 +146,7 @@ impl Registry {
                 kind TEXT NOT NULL CHECK (kind IN ('bridge', 'device')),
                 device_id BLOB UNIQUE,
                 revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+                inner_spki BLOB,
                 CHECK ((kind = 'bridge' AND device_id IS NULL)
                     OR (kind = 'device' AND device_id IS NOT NULL))
             );
@@ -163,6 +165,26 @@ impl Registry {
             INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', 0);",
         )
         .map_err(|_| Error::Storage)?;
+        let has_inner_spki = {
+            let mut statement = db
+                .prepare("PRAGMA table_info(members)")
+                .map_err(|_| Error::Storage)?;
+            let columns = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|_| Error::Storage)?;
+            let mut found = false;
+            for column in columns {
+                if column.map_err(|_| Error::Storage)? == "inner_spki" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_inner_spki {
+            db.execute("ALTER TABLE members ADD COLUMN inner_spki BLOB", [])
+                .map_err(|_| Error::Storage)?;
+        }
         Ok(Self { db })
     }
 
@@ -202,7 +224,20 @@ impl Registry {
         peer_spki: &[u8],
         now_unix_secs: u64,
     ) -> Result<Member, Error> {
+        self.redeem_with_inner(token, peer_spki, None, now_unix_secs)
+    }
+
+    pub fn redeem_with_inner(
+        &mut self,
+        token: &EnrollmentToken,
+        peer_spki: &[u8],
+        inner_spki: Option<&[u8]>,
+        now_unix_secs: u64,
+    ) -> Result<Member, Error> {
         if peer_spki.is_empty() || peer_spki.len() > MAX_SPKI_BYTES {
+            return Err(Error::Peer);
+        }
+        if inner_spki.is_some_and(|pin| pin.is_empty() || pin.len() > MAX_SPKI_BYTES) {
             return Err(Error::Peer);
         }
         let now = i64::try_from(now_unix_secs).map_err(|_| Error::Time)?;
@@ -261,10 +296,13 @@ impl Registry {
             }
             _ => return Err(Error::Storage),
         };
+        if matches!(member_kind, MemberKind::Bridge) && inner_spki.is_some() {
+            return Err(Error::Peer);
+        }
         tx.execute(
-            "INSERT INTO members (peer_spki, kind, device_id, revoked)
-             VALUES (?1, ?2, ?3, 0)",
-            params![peer_spki, kind, device_id],
+            "INSERT INTO members (peer_spki, kind, device_id, revoked, inner_spki)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            params![peer_spki, kind, device_id, inner_spki],
         )
         .map_err(|_| Error::Storage)?;
         tx.execute(
@@ -282,6 +320,7 @@ impl Registry {
             peer_spki: peer_spki.to_vec(),
             kind: member_kind,
             revoked: false,
+            inner_spki: inner_spki.map(ToOwned::to_owned),
         })
     }
 
@@ -372,7 +411,7 @@ impl Registry {
         let mut statement = self
             .db
             .prepare(
-                "SELECT peer_spki, kind, device_id, revoked FROM members
+                "SELECT peer_spki, kind, device_id, revoked, inner_spki FROM members
                  ORDER BY rowid",
             )
             .map_err(|_| Error::Storage)?;
@@ -383,12 +422,14 @@ impl Registry {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<Vec<u8>>>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
                 ))
             })
             .map_err(|_| Error::Storage)?;
         let mut members = Vec::new();
         for row in rows {
-            let (peer_spki, kind, device_id, revoked) = row.map_err(|_| Error::Storage)?;
+            let (peer_spki, kind, device_id, revoked, inner_spki) =
+                row.map_err(|_| Error::Storage)?;
             let kind = match kind.as_str() {
                 "bridge" => MemberKind::Bridge,
                 "device" => {
@@ -403,9 +444,24 @@ impl Registry {
                 peer_spki,
                 kind,
                 revoked: revoked != 0,
+                inner_spki,
             });
         }
         Ok(members)
+    }
+
+    pub fn device_inner_spki(&self, device: DeviceId) -> Result<Option<Vec<u8>>, Error> {
+        let value: Option<Option<Vec<u8>>> = self
+            .db
+            .query_row(
+                "SELECT inner_spki FROM members
+                 WHERE kind = 'device' AND device_id = ?1 AND revoked = 0",
+                params![device.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        Ok(value.flatten())
     }
 
     /// Build the current active allowlist. Revoked members are excluded and
