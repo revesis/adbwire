@@ -1,5 +1,4 @@
 /.gradle
-/.kotlin
 /captures/
 /local.properties
 *.iml

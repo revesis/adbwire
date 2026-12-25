@@ -1,6 +1,6 @@
 # Android feasibility gate
 
-> **UI change (D037):** The physical-device results below up to version 0.0.8 were recorded with the earlier Flutter UI. References to Flutter, Dart and Pigeon describe the builds under test at that time. The Kotlin service, network code and Rust core were kept.
+> **UI change (D037):** The physical-device results below up to version 0.0.8 were recorded with the earlier Flutter UI. References to Flutter, Dart and Pigeon describe the builds under test at that time. The service, network code and Rust core were kept. That platform code was converted from Kotlin to Java later (D038), so mentions of Kotlin below also describe the builds under test at that time. The converted code has host evidence only so far.
 >
 > **Java UI device evidence (pre-release build, API 30):** An in-place update kept enrollment and all private files. All screens, ADB daemon status, agent start, the Rust timer, and approving and denying a host worked without a crash. A stock ADB session through the relay ran commands for 70 seconds and pushed 5 MB. Pulling 5 MB failed with a TLS `BadRecordMac` alert. Plain `curl` uploads of 256 KB and more from the same phone to an unrelated server failed the same way, and an API 37 phone on mobile data with the earlier 0.0.8 build pulled 5 MB intact, so this points to the phone's network path. Not verified on a device: QR scanning, enrollment, stopping the agent and in-app update installation with the Java UI, the Java UI on API 37, and the TLS channel stall fix.
 

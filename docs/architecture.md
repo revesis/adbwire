@@ -33,6 +33,6 @@ stock adb -> loopback bridge                   phone agent -> local adbd
 | Protocol | [Pure Rust control checks and exclusive gate](protocol.md), [on-device approval rehearsal](android.md#physical-rehearsal-regression-api-30-arm64) | Network codec, durable trust or live session enforcement |
 | Android | [Discovery and one local TCP connect on API 30](android.md) | Authenticated ADB session, pairing, long-lived forwarding or session enforcement |
 
-The Android target keeps UI in Java, platform lifecycle in Kotlin and authorization in Rust. The UI exchanges local commands and snapshots with the platform code, not ADB bytes. Neither the existing diagnostic timer nor the local server health socket is a session controller.
+The Android target keeps UI and platform lifecycle in Java and authorization in Rust. The UI exchanges local commands and snapshots with the platform code, not ADB bytes. Neither the existing diagnostic timer nor the local server health socket is a session controller.
 
 See [security boundaries](security.md), [decisions](decisions/README.md) and the [roadmap](roadmap.md).

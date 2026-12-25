@@ -32,7 +32,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import kotlin.Unit;
 
 /** Production backend. Discovery stays passive; only an explicit, separate action tests TCP. */
 final class AndroidBackend implements Backend {
@@ -62,12 +61,11 @@ final class AndroidBackend implements Backend {
         preferences = this.context.getSharedPreferences("appearance", Context.MODE_PRIVATE);
         monitor = new NetworkMonitor(connectivity, value -> {
             if (value == null
-                    || (candidate != null && candidate.getGeneration() != value.generation())
+                    || (candidate != null && candidate.generation != value.generation())
                     || (socket != null && socketGeneration != value.generation())) {
                 invalidateEndpoint();
             }
             if (networkListener != null) networkListener.changed(value);
-            return Unit.INSTANCE;
         });
     }
 
@@ -103,7 +101,7 @@ final class AndroidBackend implements Backend {
         resumed = false;
         if (demoOpened) {
             demoOpened = false;
-            NativeCore.INSTANCE.demo(DemoAction.LEAVE.ordinal(), 0, SystemClock.elapsedRealtime());
+            NativeCore.demo(DemoAction.LEAVE.ordinal(), 0, SystemClock.elapsedRealtime());
         }
         invalidateEndpoint();
         if (probe != null) probe.cancel();
@@ -170,7 +168,7 @@ final class AndroidBackend implements Backend {
     @Override
     public void adbdStatus(Callback<AdbdStatus> callback) {
         background(() -> {
-            Integer port = LocalDebuggingConnectorKt.localAdbdPort(context);
+            Integer port = LocalDebuggingConnector.localAdbdPort(context);
             if (port == null) {
                 boolean off = wirelessDebuggingState() == WirelessDebuggingState.DISABLED;
                 return new AdbdStatus(off ? AdbdState.STOPPED : AdbdState.UNKNOWN, null, false);
@@ -187,16 +185,7 @@ final class AndroidBackend implements Backend {
 
     private void invalidateEndpoint() {
         candidate = null;
-        closeQuietly(socket);
-    }
-
-    private static void closeQuietly(Socket socket) {
-        if (socket == null) return;
-        try {
-            socket.close();
-        } catch (IOException ignored) {
-            // The socket carries no data.
-        }
+        DebugEndpoint.closeQuietly(socket);
     }
 
     @Override
@@ -244,7 +233,7 @@ final class AndroidBackend implements Backend {
         DebugEndpoint expected = candidate;
         candidate = null;
         long start = SystemClock.elapsedRealtime();
-        if (expected == null || start - expected.getSeenAt() > 60_000 || !sameNetwork(expected.getGeneration())) {
+        if (expected == null || start - expected.seenAt > 60_000 || !sameNetwork(expected.generation)) {
             callback.done(TcpResult.STALE, null);
             return;
         }
@@ -256,21 +245,17 @@ final class AndroidBackend implements Backend {
             }
             DebugEndpoint fresh = candidate;
             candidate = null;
-            if (fresh == null || !resumed || !fresh.sameEndpoint(expected) || !sameNetwork(fresh.getGeneration())) {
+            if (fresh == null || !resumed || !fresh.sameEndpoint(expected) || !sameNetwork(fresh.generation)) {
                 callback.done(TcpResult.STALE, null);
                 return;
             }
             Socket connection = fresh.newSocket(connectivity);
-            if (connection == null) {
-                callback.done(TcpResult.FAILED, null);
-                return;
-            }
-            socketGeneration = fresh.getGeneration();
+            socketGeneration = fresh.generation;
             socket = connection;
             background(() -> fresh.connectOnce(connection, start), TcpResult.FAILED, (result, ignored) -> {
                 socket = null;
-                closeQuietly(connection);
-                callback.done(sameNetwork(fresh.getGeneration()) ? result : TcpResult.STALE, null);
+                DebugEndpoint.closeQuietly(connection);
+                callback.done(sameNetwork(fresh.generation) ? result : TcpResult.STALE, null);
             });
         });
     }
@@ -290,51 +275,51 @@ final class AndroidBackend implements Backend {
 
     @Override
     public boolean startDeviceAgent() {
-        return !notificationPermissionMissing() && DeviceAgentService.Companion.requestStart(context);
+        return !notificationPermissionMissing() && DeviceAgentService.requestStart(context);
     }
 
     @Override
     public String deviceAgentStartHint() {
         if (!agentConfig().isFile()) return "config";
         if (notificationPermissionMissing()) return "permission";
-        return DeviceAgentService.Companion.notificationsEnabled(context) ? "" : "notifications";
+        return DeviceAgentService.notificationsEnabled(context) ? "" : "notifications";
     }
 
     @Override
     public void stopDeviceAgent() {
-        DeviceAgentService.Companion.requestStop(context);
+        DeviceAgentService.requestStop(context);
     }
 
     @Override
     public DeviceAgentPhase deviceAgentPhase() {
-        return DeviceAgent.INSTANCE.status().phase();
+        return DeviceAgent.phase();
     }
 
     @Override
     public String pendingApproval() {
-        return DeviceAgent.INSTANCE.pendingApproval();
+        return DeviceAgent.pendingApproval();
     }
 
     @Override
     public boolean approveHost() {
-        return DeviceAgent.INSTANCE.approveHost();
+        return DeviceAgent.approveHost();
     }
 
     @Override
     public boolean denyHost() {
-        return DeviceAgent.INSTANCE.denyHost();
+        return DeviceAgent.denyHost();
     }
 
     @Override
     public List<PairedHost> pairedHosts() {
-        List<PairedHost> hosts = DeviceAgent.INSTANCE.pairedHosts(agentConfig());
+        List<PairedHost> hosts = DeviceAgent.pairedHosts(agentConfig());
         if (hosts == null) throw new PlatformException("hosts-unavailable");
         return hosts;
     }
 
     @Override
     public boolean setHostPolicy(String pinHex, HostPolicy policy) {
-        return DeviceAgent.INSTANCE.setHostPolicy(agentConfig(), pinHex, policy);
+        return DeviceAgent.setHostPolicy(agentConfig(), pinHex, policy);
     }
 
     // Enrollment
@@ -370,7 +355,7 @@ final class AndroidBackend implements Backend {
                 Os.fchmod(output.getFD(), 0600);
                 output.write(bootstrap);
             }
-            enrolled = DeviceAgent.INSTANCE.enroll(file);
+            enrolled = DeviceAgent.enroll(file);
             return enrolled;
         } finally {
             // The file holds a one-time credential. Do not leave it after a failure.
@@ -384,7 +369,7 @@ final class AndroidBackend implements Backend {
     public DemoSnapshot demo(DemoAction action, long revision) {
         if (action != DemoAction.LEAVE && !resumed) throw new PlatformException("demo-background");
         demoOpened = action != DemoAction.LEAVE;
-        long[] data = NativeCore.INSTANCE.demo(action.ordinal(), revision, SystemClock.elapsedRealtime());
+        long[] data = NativeCore.demo(action.ordinal(), revision, SystemClock.elapsedRealtime());
         DemoPhase[] phases = DemoPhase.values();
         if (data == null || data[0] < 0 || data[0] >= phases.length) {
             throw new PlatformException("demo-unavailable");
@@ -394,18 +379,18 @@ final class AndroidBackend implements Backend {
 
     @Override
     public void startTimer() {
-        if (notificationPermissionMissing()) TimerService.Companion.permissionMissing();
-        else TimerService.Companion.requestStart(context);
+        if (notificationPermissionMissing()) TimerService.permissionMissing();
+        else TimerService.requestStart(context);
     }
 
     @Override
     public void stopTimer() {
-        TimerService.Companion.requestStop(context);
+        TimerService.requestStop(context);
     }
 
     @Override
     public TimerSnapshot timerSnapshot() {
-        return TimerService.Companion.snapshot();
+        return TimerService.snapshot();
     }
 
     // App
@@ -432,7 +417,7 @@ final class AndroidBackend implements Backend {
 
     @Override
     public String coreVersion() {
-        return NativeCore.INSTANCE.version();
+        return NativeCore.version();
     }
 
     @Override
@@ -444,10 +429,8 @@ final class AndroidBackend implements Backend {
     @Override
     public void installUpdate(Updates.Release release, Progress progress, Callback<UpdateInstallResult> callback) {
         background(() -> updater.install(release.tag(), release.assetName(), release.sha256(), release.size(),
-                (downloaded, total) -> {
-                    main.post(() -> progress.update(downloaded, total));
-                    return Unit.INSTANCE;
-                }), UpdateInstallResult.INSTALL_FAILED, callback);
+                (downloaded, total) -> main.post(() -> progress.update(downloaded, total))),
+                UpdateInstallResult.INSTALL_FAILED, callback);
     }
 
     @Override

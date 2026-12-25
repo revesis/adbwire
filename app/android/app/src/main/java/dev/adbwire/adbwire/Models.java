@@ -47,8 +47,6 @@ public final class Models {
 
     public record AdbdStatus(AdbdState state, Integer port, boolean localTcp) {}
 
-    public record DeviceAgentStatus(DeviceAgentPhase phase) {}
-
     public record PairedHost(String pinHex, String fingerprint, HostPolicy policy, long lastApprovedAt) {}
 
     public record NetworkSnapshot(

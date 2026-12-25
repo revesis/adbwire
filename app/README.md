@@ -1,6 +1,6 @@
 # adbwire Android client
 
-A native Android app: Java and XML views for the UI, Kotlin for the foreground service, networking and updates, Rust for transport and authorization. The Gradle project is in `android/`. The minimum version is API 30; builds target ARM64.
+A native Android app: Java for the UI, foreground service, networking and updates, XML for the views, Rust for transport and authorization. The Gradle project is in `android/`. The minimum version is API 30; builds target ARM64.
 
 ## Screens
 

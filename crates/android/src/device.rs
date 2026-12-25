@@ -1,6 +1,6 @@
 //! Android JNI device agent controller. Production enrollment and UI lifecycle
 //! are not implemented; config and certificates are explicit local development
-//! inputs. The Kotlin connector owns fresh local endpoint validation per stream.
+//! inputs. The Java connector owns fresh local endpoint validation per stream.
 use crate::hosts::{
     HostTrust, POLICY_ALLOW_WHILE_RUNNING, POLICY_ASK, POLICY_BLOCKED, RequestDecision,
 };
@@ -429,7 +429,7 @@ fn jni_provider(connector: Arc<JniConnector>) -> Arc<LocalProvider> {
         if fd < 0 {
             return Err(DeviceError::Local);
         }
-        // Kotlin transfers ownership of a freshly connected local socket fd.
+        // Java transfers ownership of a freshly connected local socket fd.
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         Ok(stream)
     })
@@ -462,7 +462,7 @@ fn jni_relay_provider(
         if fd < 0 {
             return Err(DeviceError::Relay);
         }
-        // Kotlin transfers ownership of a freshly connected relay socket fd.
+        // Java transfers ownership of a freshly connected relay socket fd.
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         Ok(stream)
     })

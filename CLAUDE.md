@@ -28,7 +28,7 @@ The JDK and the Android SDK are not necessarily on `PATH`. Source `scripts/env.s
 source scripts/env.sh && cd app/android && ./gradlew :app:testDebugUnitTest --tests '*AppModelTest.discovery*'
 ```
 
-Container deployment: `deploy/prepare.sh` (static musl binary), then `deploy/smoke.sh podman|docker`. CI (`.github/workflows/rust.yml`) covers Rust and the container smoke test only, so app and JNI changes must be checked locally. `AndroidBackend` and the Kotlin service code have no unit tests; tests replace them with `FakeBackend`.
+Container deployment: `deploy/prepare.sh` (static musl binary), then `deploy/smoke.sh podman|docker`. CI (`.github/workflows/rust.yml`) covers Rust and the container smoke test only, so app and JNI changes must be checked locally. UI tests replace the platform with `FakeBackend`; `PlatformTest` covers only platform decisions that need no native library, so services, NSD and JNI calls need a device check.
 
 ## Architecture
 
@@ -65,11 +65,11 @@ Changes to the wire header, control notification or heartbeat affect `route`, `r
 
 ### Android side
 
-- **Rust (`crates/android`)** is the JNI library. It wraps the platform-independent `DeviceRuntime` from `crates/device`, and owns enrollment, approval state and the paired-host trust store (`hosts.rs`). Rust cannot open arbitrary targets: it calls back into Kotlin for connected socket fds, for both the local adbd and relay legs.
-- **Kotlin** owns the foreground service, NSD discovery, local endpoint revalidation and network selection. `DeviceNetworks`/`LocalDebuggingConnector` keep local ADB on Wi-Fi while relay traffic may use cellular, without changing the process default network.
-- **Java** is the UI. `AppModel` holds all state and decisions, `ScreenRenderer` only renders, `MainActivity` wires input and dialogs. The agent outlives the activity, so `AppModel` polls snapshots instead of owning agent state. The UI must not see ADB bytes.
+- **Rust (`crates/android`)** is the JNI library. It wraps the platform-independent `DeviceRuntime` from `crates/device`, and owns enrollment, approval state and the paired-host trust store (`hosts.rs`). Rust cannot open arbitrary targets: it calls back into Java for connected socket fds, for both the local adbd and relay legs.
+- **Java platform code** owns the foreground service, NSD discovery, local endpoint revalidation and network selection. `DeviceNetworks`/`LocalDebuggingConnector` keep local ADB on Wi-Fi while relay traffic may use cellular, without changing the process default network.
+- **Java UI:** `AppModel` holds all state and decisions, `ScreenRenderer` only renders, `MainActivity` wires input and dialogs. The agent outlives the activity, so `AppModel` polls snapshots instead of owning agent state. The UI must not see ADB bytes.
 
-Adding a platform call means extending `Backend`, `AndroidBackend` and the test `FakeBackend`, and for native calls adding an `external fun` in `NativeCore.kt` with a matching `Java_dev_adbwire_adbwire_NativeCore_*` export. Enum ordinals in `Models.java` are JNI values.
+Adding a platform call means extending `Backend`, `AndroidBackend` and the test `FakeBackend`, and for native calls adding a `static native` method in `NativeCore.java` with a matching `Java_dev_adbwire_adbwire_NativeCore_*` export. Enum ordinals in `Models.java` are JNI values.
 
 `crates/protocol` (session gate) is used only by the in-app offline approval rehearsal (`demo.rs`). It does not enforce live sessions; live approval is in `crates/android/src/device.rs`.
 
@@ -91,6 +91,6 @@ Adding a platform call means extending `Backend`, `AndroidBackend` and the test 
 
 ## Releases
 
-Increase both `versionCode` and `versionName` in `app/android/app/build.gradle.kts`; the in-app updater needs both. The updater also relies on the tag format, exact APK asset names and a matching `SHA256SUMS` entry described in `docs/development.md`.
+Increase both `versionCode` and `versionName` in `app/android/app/build.gradle`; the in-app updater needs both. The updater also relies on the tag format, exact APK asset names and a matching `SHA256SUMS` entry described in `docs/development.md`.
 
 A release is a GitHub prerelease `vX.Y.Z-dev` on `main` with `adbwire-android-arm64-debug.apk`, `adbwire-linux-x86_64`, `adbwire-linux-aarch64` (static musl) and `SHA256SUMS`. Pass the branch name to `gh release create --target`; a commit SHA has been rejected with HTTP 422. `deploy/prepare.sh` and `deploy/zig-cc` build for the native architecture only, so the other Linux binary needs a separate cross-compiler wrapper. Publishing, like pushing, needs the user's request.
