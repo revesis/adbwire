@@ -1,9 +1,9 @@
 use adbwire_bridge::{BridgeRuntime, BridgeStore};
-use adbwire_device::{DeviceRuntime, Error as DeviceError};
+use adbwire_device::{DeviceRuntime, Error as DeviceError, RetryPolicy};
 use adbwire_identity::{self, Role};
 use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
-use adbwire_route::DeviceId;
+use adbwire_route::{DeviceId, WireRequest};
 use adbwire_transport::Endpoint;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
@@ -11,7 +11,7 @@ use rcgen::{
 };
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex as StdMutex,
@@ -22,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::timeout,
 };
 
@@ -289,4 +289,112 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
     let _ = relay_task.await;
     adb_task.abort();
     let _ = adb_task.await;
+}
+
+#[tokio::test]
+async fn device_control_reconnects_with_backoff_after_disconnect() {
+    let fixture = Fixture::new();
+    let pins = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .membership()
+        .unwrap()
+        .peer_spkis();
+    let relay_endpoint = Arc::new(
+        fixture
+            .relay_member
+            .endpoint_with_peers(vec![fixture.ca.der().clone()], pins),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let device_pin = fixture.device_member.spki();
+    let device_id = fixture.device_id;
+    let relay_task = {
+        let relay_endpoint = Arc::clone(&relay_endpoint);
+        let accepted = Arc::clone(&accepted);
+        let registrations = Arc::clone(&registrations);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let drop_first = accepted.fetch_add(1, Ordering::SeqCst) == 0;
+                let endpoint = Arc::clone(&relay_endpoint);
+                let registrations = Arc::clone(&registrations);
+                let device_pin = device_pin.clone();
+                tokio::spawn(async move {
+                    if drop_first {
+                        drop(stream);
+                        return;
+                    }
+                    let Ok(mut channel) = endpoint
+                        .accept_async_with_peers(stream, std::slice::from_ref(&device_pin))
+                        .await
+                    else {
+                        return;
+                    };
+                    let Ok(WireRequest::Control(device)) =
+                        WireRequest::read_from_async(&mut channel).await
+                    else {
+                        return;
+                    };
+                    if device != device_id {
+                        return;
+                    }
+                    if channel.write_all(&[0u8; 10]).await.is_err()
+                        || channel.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    registrations.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                });
+            }
+        })
+    };
+    let device_membership = fixture
+        .device_member
+        .endpoint(vec![fixture.ca.der().clone()], &fixture.relay_member.spki());
+    let device_inner = fixture.device_inner.endpoint(
+        vec![fixture.ca.der().clone()],
+        &fixture.bridge_member.spki(),
+    );
+    let runtime = DeviceRuntime::new(
+        relay_address,
+        fixture.device_id,
+        device_membership,
+        device_inner,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+    )
+    .with_retry_policy(RetryPolicy {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(40),
+    })
+    .with_handshake_timeout(Duration::from_secs(2));
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let (ready_sender, ready_receiver) = oneshot::channel();
+    let device_task = tokio::spawn(runtime.run_cancellable(Some(ready_sender), shutdown_rx));
+    timeout(Duration::from_secs(5), ready_receiver)
+        .await
+        .expect("device did not reconnect after the dropped connection")
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while registrations.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("device did not reconnect after control disconnects");
+    assert!(accepted.load(Ordering::SeqCst) >= 4);
+    shutdown.send(true).unwrap();
+    let result = timeout(Duration::from_secs(5), device_task)
+        .await
+        .expect("device runtime did not stop")
+        .unwrap();
+    assert!(result.is_ok());
+    relay_task.abort();
+    let _ = relay_task.await;
 }

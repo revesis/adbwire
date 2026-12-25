@@ -2,12 +2,12 @@
 //! The platform adapter must revalidate a local debugging endpoint for every
 //! stream; the provider returns a fresh connected local socket.
 use adbwire_route::{DeviceId, RouteRequest, StreamId, WireRequest};
-use adbwire_transport::Endpoint;
+use adbwire_transport::{AsyncChannel, Endpoint};
 use std::{
     io,
     net::{SocketAddr, TcpStream as StdTcpStream},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,10 +16,86 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_is_bounded() {
+        let policy = RetryPolicy {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(500),
+        };
+        for attempt in 0..12 {
+            let factor = 1u32 << attempt.min(20);
+            let capped = policy.max.min(policy.initial.saturating_mul(factor));
+            let delay = policy.delay(attempt);
+            assert!(delay <= capped);
+            assert!(delay >= capped / 2);
+        }
+        let zero = RetryPolicy {
+            initial: Duration::ZERO,
+            max: Duration::ZERO,
+        };
+        assert_eq!(zero.delay(0), Duration::ZERO);
+    }
+
+    #[test]
+    fn permanent_runtime_errors_do_not_retry() {
+        assert!(Error::Timeout.recoverable());
+        assert!(!Error::Protocol.recoverable());
+        assert!(!Error::Stream.recoverable());
+        assert!(!Error::Denied.recoverable());
+    }
+}
+
 pub type LocalProvider = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
 pub type RelayConnector = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
 pub type HostAuthorizer = dyn Fn(&[u8]) -> bool + Send + Sync;
 pub type StreamErrorHandler = dyn Fn(&Error) + Send + Sync;
+pub type ControlStatusHandler = dyn Fn(Option<&Error>) + Send + Sync;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RetryPolicy {
+    pub initial: Duration,
+    pub max: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+        }
+    }
+}
+
+impl RetryPolicy {
+    fn delay(self, attempt: u32) -> Duration {
+        let factor = 1u32 << attempt.min(20);
+        let capped = self.max.min(self.initial.saturating_mul(factor));
+        let nanos = capped.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let half = nanos / 2;
+        if half == 0 {
+            return Duration::from_nanos(nanos);
+        }
+        let span = nanos - half;
+        Duration::from_nanos(half + (retry_entropy(attempt) % (span + 1)))
+    }
+}
+
+fn retry_entropy(attempt: u32) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut value = now ^ u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,6 +119,26 @@ pub enum Error {
     Denied,
 }
 
+impl Error {
+    fn recoverable(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Timeout | Self::Relay => true,
+            Self::Transport(error) => matches!(
+                error,
+                adbwire_transport::Error::Io(_) | adbwire_transport::Error::Ready
+            ),
+            Self::Route(error) => matches!(
+                error,
+                adbwire_route::Error::Io(_)
+                    | adbwire_route::Error::Duplicate
+                    | adbwire_route::Error::Limit
+                    | adbwire_route::Error::Unavailable
+            ),
+            Self::Protocol | Self::Stream | Self::Local | Self::Denied => false,
+        }
+    }
+}
+
 pub struct DeviceRuntime {
     relay_addr: SocketAddr,
     device_id: DeviceId,
@@ -52,7 +148,9 @@ pub struct DeviceRuntime {
     relay_provider: Option<Arc<RelayConnector>>,
     authorizer: Arc<HostAuthorizer>,
     stream_error: Option<Arc<StreamErrorHandler>>,
+    control_status: Option<Arc<ControlStatusHandler>>,
     handshake_timeout: Duration,
+    retry: RetryPolicy,
 }
 
 impl DeviceRuntime {
@@ -92,7 +190,9 @@ impl DeviceRuntime {
             relay_provider: None,
             authorizer: Arc::new(|_| false),
             stream_error: None,
+            control_status: None,
             handshake_timeout: Duration::from_secs(5),
+            retry: RetryPolicy::default(),
         }
     }
 
@@ -113,6 +213,19 @@ impl DeviceRuntime {
         self
     }
 
+    pub fn with_control_status(mut self, handler: Arc<ControlStatusHandler>) -> Self {
+        self.control_status = Some(handler);
+        self
+    }
+
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry = RetryPolicy {
+            initial: policy.initial,
+            max: policy.max.max(policy.initial),
+        };
+        self
+    }
+
     pub fn with_handshake_timeout(mut self, handshake_timeout: Duration) -> Self {
         self.handshake_timeout = handshake_timeout;
         self
@@ -129,7 +242,7 @@ impl DeviceRuntime {
 
     pub async fn run_cancellable(
         self,
-        ready: Option<oneshot::Sender<()>>,
+        mut ready: Option<oneshot::Sender<()>>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), Error> {
         let Self {
@@ -141,76 +254,177 @@ impl DeviceRuntime {
             relay_provider,
             authorizer,
             stream_error,
+            control_status,
             handshake_timeout,
+            retry,
         } = self;
-        let mut control = timeout(handshake_timeout, async {
-            let stream = connect_relay(relay_addr, relay_provider.clone()).await?;
-            let mut outer = membership_endpoint.connect_async(stream).await?;
-            WireRequest::Control(device_id)
-                .write_to_async(&mut outer)
-                .await?;
-            outer.flush().await?;
-            Ok::<_, Error>(outer)
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
-        let mut ack = [0u8; 10];
-        timeout(handshake_timeout, control.read_exact(&mut ack))
-            .await
-            .map_err(|_| Error::Timeout)??;
-        if u64::from_be_bytes(ack[..8].try_into().unwrap()) != 0 || ack[8..] != [0, 0] {
-            return Err(Error::Protocol);
-        }
-        if let Some(ready) = ready {
-            let _ = ready.send(());
-        }
+        let mut attempt: u32 = 0;
         loop {
-            let mut header = [0u8; 10];
-            tokio::select! {
-                result = control.read_exact(&mut header) => {
-                    result?;
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let mut control = match connect_control(
+                relay_addr,
+                device_id,
+                Arc::clone(&membership_endpoint),
+                relay_provider.clone(),
+                handshake_timeout,
+            )
+            .await
+            {
+                Ok(control) => {
+                    attempt = 0;
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
+                    if let Some(handler) = &control_status {
+                        handler(None);
+                    }
+                    control
                 }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
+                Err(error) => {
+                    if let Some(handler) = &control_status {
+                        handler(Some(&error));
+                    }
+                    if !error.recoverable() {
+                        return Err(error);
+                    }
+                    if !wait_retry(&mut shutdown, retry.delay(attempt)).await {
                         return Ok(());
                     }
+                    attempt = attempt.saturating_add(1);
                     continue;
                 }
-            }
-            let stream_id = StreamId::new(u64::from_be_bytes(header[..8].try_into().unwrap()))
-                .map_err(|_| Error::Stream)?;
-            let pin_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
-            if pin_len == 0 || pin_len > 4096 {
-                return Err(Error::Protocol);
-            }
-            let mut bridge_pin = vec![0u8; pin_len];
-            control.read_exact(&mut bridge_pin).await?;
-            let membership_endpoint = Arc::clone(&membership_endpoint);
-            let inner_endpoint = Arc::clone(&inner_endpoint);
-            let local_provider = Arc::clone(&local_provider);
-            let relay_provider = relay_provider.clone();
-            let authorizer = Arc::clone(&authorizer);
-            let stream_error = stream_error.clone();
-            tokio::spawn(async move {
-                if let Err(error) = forward_stream(
-                    relay_addr,
-                    device_id,
-                    membership_endpoint,
-                    inner_endpoint,
-                    local_provider,
-                    relay_provider,
-                    authorizer,
-                    stream_id,
-                    bridge_pin,
-                    handshake_timeout,
-                )
-                .await
-                    && let Some(handler) = stream_error
-                {
-                    handler(&error);
+            };
+            let result = drive_control(
+                &mut control,
+                relay_addr,
+                device_id,
+                Arc::clone(&membership_endpoint),
+                Arc::clone(&inner_endpoint),
+                Arc::clone(&local_provider),
+                relay_provider.clone(),
+                Arc::clone(&authorizer),
+                stream_error.clone(),
+                handshake_timeout,
+                &mut shutdown,
+            )
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if let Some(handler) = &control_status {
+                        handler(Some(&error));
+                    }
+                    if !error.recoverable() {
+                        return Err(error);
+                    }
+                    if !wait_retry(&mut shutdown, retry.delay(attempt)).await {
+                        return Ok(());
+                    }
+                    attempt = attempt.saturating_add(1);
                 }
-            });
+            }
         }
+    }
+}
+
+async fn wait_retry(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => !*shutdown.borrow(),
+        changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
+    }
+}
+
+async fn connect_control(
+    relay_addr: SocketAddr,
+    device_id: DeviceId,
+    membership_endpoint: Arc<Endpoint>,
+    relay_provider: Option<Arc<RelayConnector>>,
+    handshake_timeout: Duration,
+) -> Result<AsyncChannel<TcpStream>, Error> {
+    let (control, ack) = timeout(handshake_timeout, async {
+        let stream = connect_relay(relay_addr, relay_provider).await?;
+        let mut outer = membership_endpoint.connect_async(stream).await?;
+        WireRequest::Control(device_id)
+            .write_to_async(&mut outer)
+            .await?;
+        outer.flush().await?;
+        let mut ack = [0u8; 10];
+        outer.read_exact(&mut ack).await?;
+        Ok::<_, Error>((outer, ack))
+    })
+    .await
+    .map_err(|_| Error::Timeout)??;
+    if u64::from_be_bytes(ack[..8].try_into().unwrap()) != 0 || ack[8..] != [0, 0] {
+        return Err(Error::Protocol);
+    }
+    Ok(control)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_control(
+    control: &mut AsyncChannel<TcpStream>,
+    relay_addr: SocketAddr,
+    device_id: DeviceId,
+    membership_endpoint: Arc<Endpoint>,
+    inner_endpoint: Arc<Endpoint>,
+    local_provider: Arc<LocalProvider>,
+    relay_provider: Option<Arc<RelayConnector>>,
+    authorizer: Arc<HostAuthorizer>,
+    stream_error: Option<Arc<StreamErrorHandler>>,
+    handshake_timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), Error> {
+    loop {
+        let mut header = [0u8; 10];
+        tokio::select! {
+            result = control.read_exact(&mut header) => {
+                result?;
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+        let stream_id = StreamId::new(u64::from_be_bytes(header[..8].try_into().unwrap()))
+            .map_err(|_| Error::Stream)?;
+        let pin_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
+        if pin_len == 0 || pin_len > 4096 {
+            return Err(Error::Protocol);
+        }
+        let mut bridge_pin = vec![0u8; pin_len];
+        control.read_exact(&mut bridge_pin).await?;
+        let membership_endpoint = Arc::clone(&membership_endpoint);
+        let inner_endpoint = Arc::clone(&inner_endpoint);
+        let local_provider = Arc::clone(&local_provider);
+        let relay_provider = relay_provider.clone();
+        let authorizer = Arc::clone(&authorizer);
+        let stream_error = stream_error.clone();
+        tokio::spawn(async move {
+            if let Err(error) = forward_stream(
+                relay_addr,
+                device_id,
+                membership_endpoint,
+                inner_endpoint,
+                local_provider,
+                relay_provider,
+                authorizer,
+                stream_id,
+                bridge_pin,
+                handshake_timeout,
+            )
+            .await
+                && let Some(handler) = stream_error
+            {
+                handler(&error);
+            }
+        });
     }
 }
 

@@ -279,3 +279,176 @@ fn bridge_profile_loads_relative_paths() {
         format!("127.0.0.1:{port}")
     );
 }
+
+#[test]
+fn tcpip_command_persists_port_switches_and_verifies_reconnect() {
+    let temporary = tempdir().unwrap();
+    let root = temporary.path();
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let device = adbwire_bridge::BridgeDeviceId::from_bytes([0x22; 32]).unwrap();
+    let data_dir = root.join("bridge-data");
+    {
+        let mut store = adbwire_bridge::BridgeStore::open(&data_dir).unwrap();
+        let endpoint = store
+            .endpoint(
+                device,
+                "phone2",
+                Some(port),
+                Ipv4Addr::LOCALHOST.into(),
+                port,
+            )
+            .unwrap();
+        drop(endpoint);
+    }
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fake = bin.join("adb");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+{
+  printf 'CALL'
+  for arg in "$@"; do printf ' <%s>' "$arg"; done
+  printf '\n'
+} >> "$ADB_LOG"
+case "$*" in
+  *"shell run-as dev.adbwire.adbwire"*) printf '5557\n'; exit 0 ;;
+  *"getprop service.adb.tcp.port"*) printf '5557\n'; exit 0 ;;
+  *"tcpip 5557"*) printf 'restarting in TCP mode port: 5557\n'; exit 0 ;;
+  *"disconnect 127.0.0.1:"*) exit 0 ;;
+  *"connect 127.0.0.1:"*) printf 'connected\n'; exit 0 ;;
+  *"get-state"*) printf 'device\n'; exit 0 ;;
+  *) printf 'unexpected adb invocation: %s\n' "$*" >&2; exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("adb.log");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_adbwire"))
+        .env("PATH", path)
+        .env("ADB_LOG", &log)
+        .args(["tcpip", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--port", "5557", "--json", "phone2"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["alias"], "phone2");
+    assert_eq!(value["port"], 5557);
+    assert_eq!(value["endpoint"], format!("127.0.0.1:{port}"));
+    assert_eq!(value["device_id"], "22".repeat(32));
+
+    let log = fs::read_to_string(log).unwrap();
+    let calls: Vec<&str> = log.lines().collect();
+    assert!(calls[0].contains(&format!("<127.0.0.1:{port}> <get-state>")));
+    assert!(calls[1].contains("<shell> <run-as dev.adbwire.adbwire sh -c"));
+    assert!(calls[1].contains("echo 5557"));
+    let persist = calls
+        .iter()
+        .position(|call| call.contains("local-adbd-port"))
+        .unwrap();
+    let switch = calls
+        .iter()
+        .position(|call| call.contains(&format!("<127.0.0.1:{port}> <tcpip> <5557>")))
+        .unwrap();
+    let disconnect = calls
+        .iter()
+        .position(|call| *call == format!("CALL <disconnect> <127.0.0.1:{port}>"))
+        .unwrap();
+    assert!(persist < switch);
+    assert!(switch < disconnect);
+    assert!(
+        calls
+            .iter()
+            .any(|call| { *call == format!("CALL <connect> <127.0.0.1:{port}>") })
+    );
+    assert!(
+        calls
+            .last()
+            .unwrap()
+            .contains("getprop service.adb.tcp.port")
+    );
+}
+
+#[test]
+fn tcpip_command_fails_before_restart_when_debug_app_write_fails() {
+    let temporary = tempdir().unwrap();
+    let root = temporary.path();
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let device = adbwire_bridge::BridgeDeviceId::from_bytes([0x33; 32]).unwrap();
+    let data_dir = root.join("bridge-data");
+    {
+        let mut store = adbwire_bridge::BridgeStore::open(&data_dir).unwrap();
+        let endpoint = store
+            .endpoint(
+                device,
+                "phone2",
+                Some(port),
+                Ipv4Addr::LOCALHOST.into(),
+                port,
+            )
+            .unwrap();
+        drop(endpoint);
+    }
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fake = bin.join("adb");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+{
+  printf 'CALL'
+  for arg in "$@"; do printf ' <%s>' "$arg"; done
+  printf '\n'
+} >> "$ADB_LOG"
+case "$*" in
+  *"shell run-as dev.adbwire.adbwire"*) printf 'run-as: package not debuggable\n' >&2; exit 1 ;;
+  *"get-state"*) printf 'device\n'; exit 0 ;;
+  *) printf 'unexpected adb invocation: %s\n' "$*" >&2; exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("adb.log");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_adbwire"))
+        .env("PATH", path)
+        .env("ADB_LOG", &log)
+        .args(["tcpip", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--json", "phone2"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"], "tcpip_app");
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("<shell> <run-as dev.adbwire.adbwire sh -c"));
+    assert!(!log.contains("tcpip> <5555>"));
+}

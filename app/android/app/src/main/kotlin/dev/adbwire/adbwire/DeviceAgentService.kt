@@ -7,6 +7,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
+import android.os.PowerManager
+import android.util.Log
 import java.io.File
 
 /** Foreground owner of DeviceRuntime. Starts only with a private config file. */
@@ -16,6 +19,7 @@ class DeviceAgentService : Service() {
         private const val APPROVAL_CHANNEL = "device-agent-approval"
         private const val STOP = "dev.adbwire.adbwire.STOP_DEVICE_AGENT"
         private const val CONFIG = "device-agent.json"
+        private const val LOCK_TAG = "adbwire:device-agent"
 
         fun notificationsEnabled(context: Context): Boolean {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -45,9 +49,17 @@ class DeviceAgentService : Service() {
     private var polling = false
     private var lastApproval: String? = null
     private var lastAgentError: String? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val approvalPoller = object : Runnable {
         override fun run() {
             if (!polling) return
+            if (!DeviceAgent.isRunning()) {
+                polling = false
+                Log.w("AdbwireAgent", "runtime stopped: " + DeviceAgent.lastError())
+                stopSelf()
+                return
+            }
             val error = DeviceAgent.lastError()
             if (error.isNotEmpty() && error != lastAgentError) {
                 lastAgentError = error
@@ -65,6 +77,44 @@ class DeviceAgentService : Service() {
             }
             handler.postDelayed(this, 500)
         }
+    }
+
+    private fun acquireLocks() {
+        if (wakeLock == null) {
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = try {
+                power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, LOCK_TAG).also {
+                    it.setReferenceCounted(false)
+                    it.acquire()
+                }
+            } catch (error: RuntimeException) {
+                Log.w("AdbwireAgent", "wake lock: " + error.javaClass.simpleName)
+                null
+            }
+        }
+        if (wifiLock == null) {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifiLock = try {
+                wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, LOCK_TAG).also {
+                    it.setReferenceCounted(false)
+                    it.acquire()
+                }
+            } catch (error: RuntimeException) {
+                Log.w("AdbwireAgent", "wifi lock: " + error.javaClass.simpleName)
+                null
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        wakeLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+        wakeLock = null
+        wifiLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+        wifiLock = null
     }
 
     private fun cancelApproval() {
@@ -98,7 +148,7 @@ class DeviceAgentService : Service() {
     override fun onBind(intent: Intent) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == STOP) {
+        if (intent?.action == STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -130,18 +180,23 @@ class DeviceAgentService : Service() {
         }
         val config = File(filesDir, CONFIG)
         if (!config.isFile) {
-            android.util.Log.w("AdbwireAgent", "missing device-agent configuration")
+            Log.w("AdbwireAgent", "missing device-agent configuration")
             stopSelf()
-        } else if (!DeviceAgent.start(config, LocalDebuggingConnector(this)) &&
+            return START_NOT_STICKY
+        }
+        if (!DeviceAgent.start(config, LocalDebuggingConnector(this)) &&
             !DeviceAgent.isRunning()
         ) {
-            android.util.Log.w("AdbwireAgent", "start rejected: ${DeviceAgent.lastError()}")
+            Log.w("AdbwireAgent", "start rejected: ${DeviceAgent.lastError()}")
             stopSelf()
-        } else {
+            return START_NOT_STICKY
+        }
+        acquireLocks()
+        if (!polling) {
             polling = true
             handler.post(approvalPoller)
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {
@@ -150,6 +205,7 @@ class DeviceAgentService : Service() {
         lastApproval = null
         cancelApproval()
         DeviceAgent.stop()
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

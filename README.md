@@ -43,6 +43,7 @@ The bridge persists a loopback port per stable device identity, independent of i
 - `adbwire devices --json` lists devices and their connection states for scripts.
 - `adbwire endpoint phone` prints the connected device's endpoint or exits with an error.
 - `adbwire adb phone shell` invokes stock `adb -s <endpoint> shell` without shell interpolation. Preserve standard streams, binary output, and the child exit status. Send diagnostics to stderr.
+- `adbwire tcpip --data-dir DIR [--port 5555] phone2` switches an online wireless-connected device to USB-initialized TCP debugging through stock `adb`: it persists the app-private `local-adbd-port`, runs `adb tcpip PORT`, reconnects the loopback endpoint and verifies `service.adb.tcp.port`. It requires a debuggable development app (`run-as`); the plain-TCP adbd listener remains exposed on the phone network until `adb usb` or reboot.
 
 ## Android support
 
@@ -60,7 +61,7 @@ Detaching the Flutter engine does not stop the service. When the UI returns, bin
 
 ## Android lifecycle
 
-Default to On Demand. Users can enable Always Online to keep a control connection open through a visible foreground service, subject to Android background limits. Being online does not grant ADB access. Open a data stream only for an authorized session. When the session ends, close the data stream and return to idle in Always Online mode or disconnect in On Demand mode. An explicit Stop action ends all sessions and disables reconnection until the user starts the service again.
+Default to On Demand. Users can enable Always Online to keep a control connection open through a visible foreground service, subject to Android background limits. The user-started agent relinks after transient control or network losses with capped exponential backoff and jitter; while it runs, the foreground service holds a partial wake lock and a Wi-Fi lock so screen sleep does not suspend the connection. Explicit Stop releases the runtime and both locks, and recognized permanent authentication or authorization failures stop reconnection. Being online does not grant ADB access. Open a data stream only for an authorized session. When the session ends, close the data stream and return to idle in Always Online mode or disconnect in On Demand mode. An explicit Stop action ends all sessions and disables reconnection until the user starts the service again.
 
 ## End-to-end encryption
 

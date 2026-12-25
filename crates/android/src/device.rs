@@ -191,6 +191,12 @@ fn set_runtime_error(message: String) {
     }
 }
 
+fn clear_runtime_error() {
+    if let Ok(mut error) = LAST_ERROR.lock() {
+        error.clear();
+    }
+}
+
 fn enroll_device(bootstrap_path: &str) -> Result<(), &'static str> {
     set_last_error("");
     let result = enroll_device_inner(bootstrap_path);
@@ -468,6 +474,10 @@ fn start_agent_inner(
     .with_authorizer(android_authorizer())
     .with_stream_error(Arc::new(|error| {
         set_runtime_error(format!("forward:{error:?}"));
+    }))
+    .with_control_status(Arc::new(|status| match status {
+        Some(error) => set_runtime_error(format!("control:{error:?}")),
+        None => clear_runtime_error(),
     }));
     let (shutdown, shutdown_rx) = watch::channel(false);
     RUNNING.store(true, Ordering::SeqCst);

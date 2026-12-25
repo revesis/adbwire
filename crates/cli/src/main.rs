@@ -16,7 +16,7 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -291,6 +291,22 @@ enum Command {
         alias: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Switch a wireless-connected device to adb TCP mode using stock adb.
+    ///
+    /// Requires an online debuggable development app (run-as) so it can persist
+    /// local-adbd-port before adbd restarts. The device then listens on plain
+    /// TCP; switch back with stock `adb usb` or reboot to close that listener.
+    Tcpip {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+        #[arg(long, default_value_t = 5555)]
+        port: u16,
+        #[arg(long)]
+        json: bool,
+        alias: String,
     },
     /// Run a loopback bridge endpoint with explicit development certificates.
     Bridge {
@@ -615,6 +631,109 @@ fn validate_pin(value: &str, label: &str) -> Result<(), Failure> {
         .filter(|bytes| !bytes.is_empty())
         .map(|_| ())
         .ok_or_else(|| Failure("device_config", format!("{label} must be hex encoded")))
+}
+
+const DEVICE_APP_PACKAGE: &str = "dev.adbwire.adbwire";
+const TCPIP_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn adb_output<I, S>(args: I) -> Result<std::process::Output, Failure>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    std::process::Command::new("adb")
+        .args(args)
+        .output()
+        .map_err(|error| Failure("tcpip_adb", error.to_string()))
+}
+
+fn bounded_diagnostic(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim().chars().take(240).collect()
+}
+
+fn adb_diagnostic(output: &std::process::Output) -> String {
+    let stderr = bounded_diagnostic(&output.stderr);
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = bounded_diagnostic(&output.stdout);
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("adb exited with {}", output.status)
+}
+
+fn switch_to_tcpip(endpoint: &str, port: u16) -> Result<(), Failure> {
+    if port == 0 {
+        return Err(Failure("tcpip_args", "port must be 1 through 65535".into()));
+    }
+    let state = adb_output(["-s", endpoint, "get-state"])?;
+    if !state.status.success() || String::from_utf8_lossy(&state.stdout).trim() != "device" {
+        return Err(Failure(
+            "tcpip_device",
+            format!(
+                "device at {endpoint} is not online ({})",
+                adb_diagnostic(&state)
+            ),
+        ));
+    }
+
+    let port_text = port.to_string();
+    let persist = format!(
+        "run-as {DEVICE_APP_PACKAGE} sh -c 'mkdir -p files && echo {port} > files/local-adbd-port && cat files/local-adbd-port'"
+    );
+    let written = adb_output(["-s", endpoint, "shell", &persist])?;
+    if !written.status.success()
+        || String::from_utf8_lossy(&written.stdout).trim() != port_text.as_str()
+    {
+        return Err(Failure(
+            "tcpip_app",
+            format!(
+                "could not persist local-adbd-port through the debuggable app ({})",
+                adb_diagnostic(&written)
+            ),
+        ));
+    }
+
+    let switched = adb_output(["-s", endpoint, "tcpip", &port_text])?;
+    if !switched.status.success() {
+        return Err(Failure(
+            "tcpip_adb",
+            format!("stock adb tcpip failed ({})", adb_diagnostic(&switched)),
+        ));
+    }
+
+    let deadline = Instant::now() + TCPIP_RECONNECT_TIMEOUT;
+    loop {
+        let _ = adb_output(["disconnect", endpoint])?;
+        let _ = adb_output(["connect", endpoint])?;
+        let state = adb_output(["-s", endpoint, "get-state"])?;
+        if state.status.success() && String::from_utf8_lossy(&state.stdout).trim() == "device" {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure(
+                "tcpip_timeout",
+                format!("device at {endpoint} did not reconnect after tcpip {port}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let verify = adb_output(["-s", endpoint, "shell", "getprop service.adb.tcp.port"])?;
+    if !verify.status.success()
+        || String::from_utf8_lossy(&verify.stdout).trim() != port_text.as_str()
+    {
+        return Err(Failure(
+            "tcpip_verify",
+            format!(
+                "service.adb.tcp.port did not verify as {port} ({})",
+                adb_diagnostic(&verify)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn mapping_endpoint(bind: IpAddr, port: u16) -> Result<SocketAddr, Failure> {
@@ -1212,6 +1331,35 @@ fn run(cmd: Command) -> Result<(), Failure> {
                 .map_err(|error| Failure("adb", error.to_string()))?;
             std::process::exit(status.code().unwrap_or(1));
         }
+        Command::Tcpip {
+            data_dir,
+            bind,
+            alias,
+            port,
+            json: json_output,
+        } => {
+            if port == 0 {
+                return Err(Failure("tcpip_args", "port must be 1 through 65535".into()));
+            }
+            let store = BridgeStore::open(&data_dir)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let mapping = store
+                .find_by_alias(&alias)
+                .map_err(|error| Failure(error.code(), error.to_string()))?;
+            let endpoint = mapping_endpoint(bind, mapping.port)?;
+            switch_to_tcpip(&endpoint.to_string(), port)?;
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"ok":true,"alias":mapping.alias,
+                    "device_id":encode_hex(mapping.device_id.as_bytes()),
+                    "port":port,"endpoint":endpoint.to_string()})
+                );
+            } else {
+                println!("{} {} tcpip {}", mapping.alias, endpoint, port);
+            }
+            Ok(())
+        }
         Command::DeviceBootstrap {
             runtime_dir,
             output,
@@ -1748,6 +1896,7 @@ fn main() -> ExitCode {
             | Command::DeviceBootstrap { json: true, .. }
             | Command::Devices { json: true, .. }
             | Command::Endpoint { json: true, .. }
+            | Command::Tcpip { json: true, .. }
     );
     let server = matches!(cmd, Command::Server { .. });
     match run(cmd) {

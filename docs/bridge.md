@@ -18,6 +18,16 @@ adbwire adb --data-dir DIR ALIAS shell getprop ro.product.model
 
 `devices` and `endpoint` validate that the optional `--bind` override is loopback (default `127.0.0.1`). `adb` invokes stock `adb -s <loopback-endpoint> ...` with inherited standard streams, no shell interpolation, and returns the child's exit code. It does not implement ADB itself.
 
+The `tcpip` command switches an already-online device from wireless debugging to USB-initialized TCP debugging without opening a second host ADB server:
+
+~~~sh
+adbwire tcpip --data-dir DIR [--port 5555] [--json] ALIAS
+~~~
+
+It resolves the alias to its persisted loopback endpoint, requires stock `adb -s <endpoint> get-state` to report `device`, and persists the requested port in the debuggable development app's private `files/local-adbd-port` through `run-as dev.adbwire.adbwire`. Only after that write is verified does it run stock `adb -s <endpoint> tcpip PORT`. It then disconnects and reconnects the loopback endpoint for up to 30 seconds until stock ADB reports `device`, and verifies `getprop service.adb.tcp.port` equals the requested port. `--port` defaults to 5555 and must be 1 through 65535.
+
+The command invokes only the stock `adb` executable; it does not implement ADB protocol commands, edit Android settings, change networks, reboot or bypass Android ADB authorization. Stock ADB server selection environment variables such as `ANDROID_ADB_SERVER_PORT` are inherited. Failures use the error codes `tcpip_args`, `tcpip_device`, `tcpip_app`, `tcpip_adb`, `tcpip_timeout` and `tcpip_verify`, and any failure before the restart does not run `adb tcpip`, leaving the device in its previous debugging mode. Writing `local-adbd-port` requires a debuggable app; non-debuggable builds fail with `tcpip_app` before `adb tcpip` runs. `adb tcpip` exposes a plain-TCP adbd listener on the phone's network interfaces until `adb usb` or reboot; adbwire's relay does not protect that direct listener. Host tests execute a fake `adb` script only; physical-device verification of the command is recorded in `docs/android.md`.
+
 `BridgeRuntime::from_endpoint` takes a bound `BridgeEndpoint`, relay address, outer membership client endpoint and inner end-to-end client endpoint. Each accepted local connection gets the next nonzero stream identifier, connects outbound to the relay over membership TLS, sends a bridge route request, completes end-to-end TLS to the device, then copies bytes transparently in both directions with `copy_bidirectional`. Handshake work is bounded by a configurable timeout (5 seconds by default); failures close the local connection. ADB bytes are never interpreted and never cross into a control channel.
 
 The CLI runs a bridge endpoint with explicit development inputs:
