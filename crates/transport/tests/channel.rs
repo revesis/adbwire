@@ -413,3 +413,95 @@ fn role_methods_cannot_be_swapped() {
         Err(Error::Configuration)
     ));
 }
+
+/// Bulk data through both TLS layers and a relay-style copy loop. Small link
+/// buffers and paused readers leave writes partially flushed most of the time.
+#[tokio::test]
+async fn nested_channels_keep_bulk_data_intact_under_backpressure() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ca = authority();
+    let bridge = Node::new(&ca, Role::Bridge);
+    let relay = Node::new(&ca, Role::Server);
+    // As in production, the device has separate membership and inner identities.
+    let device = Node::new(&ca, Role::Bridge);
+    let device_inner = Node::new(&ca, Role::Server);
+    let roots = || vec![ca.der().clone()];
+    let bulk: Vec<u8> = (0..3_000_000u32)
+        .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+
+    for link in [1_000usize, 7_000, 64 * 1024] {
+        let (bridge_leg, relay_bridge_leg) = tokio::io::duplex(link);
+        let (device_leg, relay_device_leg) = tokio::io::duplex(link);
+        let bridge_outer = bridge.endpoint(roots(), &relay.spki());
+        let device_outer = device.endpoint(roots(), &relay.spki());
+        let relay_bridge = relay.endpoint(roots(), &bridge.spki());
+        let relay_device = relay.endpoint(roots(), &device.spki());
+        let (a, b, c, d) = tokio::join!(
+            bridge_outer.connect_async(bridge_leg),
+            relay_bridge.accept_async(relay_bridge_leg),
+            device_outer.connect_async(device_leg),
+            relay_device.accept_async(relay_device_leg),
+        );
+        let (bridge_channel, mut left, device_channel, mut right) =
+            (a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap());
+        let relay_task =
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut left, &mut right).await });
+        let bridge_inner = bridge.endpoint(roots(), &device_inner.spki());
+        let device_inner = device_inner.endpoint(roots(), &bridge.spki());
+        let (client, server) = tokio::join!(
+            bridge_inner.connect_async(bridge_channel),
+            device_inner.accept_async(device_channel),
+        );
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
+
+        let (mut app, mut bridge_local) = tokio::io::duplex(link);
+        let (mut adbd, mut device_local) = tokio::io::duplex(link);
+        let bridge_task = tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut bridge_local, &mut client).await
+        });
+        let device_task = tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut device_local, &mut server).await
+        });
+        // The device sends in bulk while the host keeps sending small replies.
+        let exchange = async {
+            let (mut app_reader, mut app_writer) = tokio::io::split(&mut app);
+            let (mut adbd_reader, mut adbd_writer) = tokio::io::split(&mut adbd);
+            tokio::join!(
+                async {
+                    adbd_writer.write_all(&bulk).await.unwrap();
+                    adbd_writer.flush().await.unwrap();
+                },
+                async {
+                    let mut received = vec![0u8; bulk.len()];
+                    for (index, part) in received.chunks_mut(50_000).enumerate() {
+                        app_reader.read_exact(part).await.unwrap();
+                        if index % 8 == 0 {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                    }
+                    assert!(received == bulk, "bulk data changed, link {link}");
+                },
+                async {
+                    for _ in 0..2_000 {
+                        app_writer.write_all(&[7u8; 24]).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                },
+                async {
+                    let mut replies = vec![0u8; 2_000 * 24];
+                    adbd_reader.read_exact(&mut replies).await.unwrap();
+                    assert!(replies.iter().all(|byte| *byte == 7));
+                },
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(20), exchange)
+            .await
+            .unwrap_or_else(|_| panic!("bulk exchange stalled, link {link}"));
+        drop((app, adbd));
+        for task in [bridge_task, device_task, relay_task] {
+            task.abort();
+        }
+    }
+}

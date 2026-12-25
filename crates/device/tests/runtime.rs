@@ -275,17 +275,19 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
     assert_eq!(connected.load(Ordering::SeqCst), 1);
 
     let marker = b"adbwire-device-runtime-marker";
-    for length in [8_000usize, 5_000] {
+    for length in [8_000usize, 5_000, 20_000_000] {
         let payload = payload(length, marker);
         let exchange = async {
             let mut local = TcpStream::connect(loopback_address).await.unwrap();
-            local.write_all(&payload).await.unwrap();
-            local.flush().await.unwrap();
+            let (mut reader, mut writer) = local.split();
             let mut received = vec![0u8; payload.len()];
-            local.read_exact(&mut received).await.unwrap();
-            assert_eq!(received, payload);
+            let (sent, read) =
+                tokio::join!(writer.write_all(&payload), reader.read_exact(&mut received));
+            sent.unwrap();
+            read.unwrap();
+            assert!(received == payload, "payload of {length} bytes changed");
         };
-        timeout(Duration::from_secs(5), exchange)
+        timeout(Duration::from_secs(20), exchange)
             .await
             .expect("end-to-end local exchange timed out");
     }

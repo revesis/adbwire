@@ -522,7 +522,8 @@ fn queue_tls_output(
     pending: &mut Vec<u8>,
     offset: &mut usize,
 ) -> Result<(), Error> {
-    pending.clear();
+    // Records already queued must reach the peer in order, so only drop sent bytes.
+    pending.drain(..*offset);
     *offset = 0;
     while connection.wants_write() {
         if connection.write_tls(pending)? == 0 {
@@ -596,17 +597,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for AsyncChannel<T> {
             return Poll::Ready(Err(error));
         }
         loop {
-            if this.pending_offset < this.pending_tls.len() {
-                match poll_flush_pending(
-                    &mut this.stream,
-                    &mut this.pending_tls,
-                    &mut this.pending_offset,
-                    cx,
-                ) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(())) => {}
-                }
+            // Keep reading while a send is blocked. Otherwise two peers with full
+            // send buffers would wait for each other forever.
+            if let Poll::Ready(Err(error)) = poll_flush_pending(
+                &mut this.stream,
+                &mut this.pending_tls,
+                &mut this.pending_offset,
+                cx,
+            ) {
+                return Poll::Ready(Err(error));
             }
             let unfilled = buffer.initialize_unfilled();
             if unfilled.is_empty() {
@@ -725,12 +724,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AsyncChannel<T> {
         if let Some(error) = this.pending_error.take() {
             return Poll::Ready(Err(error));
         }
-        poll_flush_pending(
+        match poll_flush_pending(
             &mut this.stream,
             &mut this.pending_tls,
             &mut this.pending_offset,
             cx,
-        )
+        ) {
+            // The stream below may be another channel with its own queue.
+            Poll::Ready(Ok(())) => Pin::new(&mut this.stream).poll_flush(cx),
+            other => other,
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
