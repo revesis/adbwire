@@ -1,7 +1,7 @@
 use adbwire_identity::{self, Role};
 use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
-use adbwire_route::{DeviceId, RouteRequest, StreamId, WireRequest};
+use adbwire_route::{CONTROL_HEARTBEAT, DeviceId, RouteRequest, StreamId, WireRequest};
 use adbwire_transport::Endpoint;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose as Usage,
@@ -381,6 +381,57 @@ async fn bridge_can_fetch_device_inner_pin_from_registry() {
     let denied = timeout(Duration::from_secs(2), outer.read_exact(&mut header)).await;
     assert!(matches!(denied, Ok(Err(_))));
 
+    serve_task.abort();
+    let _ = serve_task.await;
+}
+
+#[tokio::test]
+async fn control_heartbeat_keeps_control_alive_then_missing_heartbeat_closes() {
+    let fixture = Fixture::new();
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fixture.relay_endpoint(),
+        fixture.registry.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_heartbeat_timeout(Duration::from_millis(200));
+    let address = relay.local_addr().unwrap();
+    let serve_task = tokio::spawn(relay.serve());
+
+    let device_outer = outer_endpoint(&fixture, &fixture.device_member);
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut outer = device_outer.connect_async(stream).await.unwrap();
+    WireRequest::Control(fixture.device_id)
+        .write_to_async(&mut outer)
+        .await
+        .unwrap();
+    outer.flush().await.unwrap();
+    let mut ack = [0u8; 10];
+    timeout(Duration::from_secs(2), outer.read_exact(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack, [0u8; 10]);
+
+    for _ in 0..4 {
+        outer.write_all(&[CONTROL_HEARTBEAT]).await.unwrap();
+        outer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut probe = [0u8; 1];
+        let early = timeout(Duration::from_millis(20), outer.read(&mut probe)).await;
+        assert!(
+            early.is_err(),
+            "control closed while heartbeats were flowing"
+        );
+    }
+
+    let mut probe = [0u8; 1];
+    let closed = timeout(Duration::from_secs(2), outer.read(&mut probe))
+        .await
+        .expect("control stayed open after heartbeats stopped");
+    assert!(matches!(closed, Ok(0) | Err(_)));
     serve_task.abort();
     let _ = serve_task.await;
 }

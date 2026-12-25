@@ -27,3 +27,5 @@ The second test keeps an inner route open, revokes the device member, observes r
 The registry can be managed through the running `adbwire server` private Unix admin socket, and `adbwire server --relay-bind 127.0.0.1:PORT` starts the loopback relay in the same process and reports its bound address through `admin status`.
 
 No public interface, external network, phone, ADB endpoint, production CA or enrollment credential is involved. Production readiness still requires certificate issuance and enrollment, durable trust and revocation, bounded connection and handshake timeouts, public transport selection (QUIC preferred with authenticated TCP fallback), runtime lifecycle integration and device tests.
+
+Control connections accept a one-byte device-to-relay heartbeat after registration. The first heartbeat opts the connection into a 90-second liveness cutoff; connections that never send heartbeats retain EOF-only closure for rolling compatibility. Other device-to-relay control bytes close the control channel. Heartbeats carry no payload and do not affect route admission.

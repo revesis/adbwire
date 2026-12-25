@@ -166,6 +166,8 @@ pub enum WireRequest {
 
 const CONTROL_KIND: u8 = 3;
 const DEVICE_INNER_SPKI_KIND: u8 = 4;
+/// Device-to-relay control-channel keepalive byte. It carries no payload.
+pub const CONTROL_HEARTBEAT: u8 = 0;
 
 impl WireRequest {
     pub fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {

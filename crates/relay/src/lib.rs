@@ -2,7 +2,8 @@
 //! No public listener, enrollment transport, certificate issuance or Android integration.
 use adbwire_registry::Registry;
 use adbwire_route::{
-    DeviceId, Error as RouteError, Membership, PeerKind, RouteLease, Router, StreamId, WireRequest,
+    CONTROL_HEARTBEAT, DeviceId, Error as RouteError, Membership, PeerKind, RouteLease, Router,
+    StreamId, WireRequest,
 };
 use adbwire_transport::{AsyncChannel, Endpoint};
 use std::{
@@ -73,6 +74,7 @@ pub struct Relay {
     router: Arc<Router>,
     state: Arc<StdMutex<State>>,
     max_routes: usize,
+    heartbeat_timeout: Duration,
 }
 
 impl Relay {
@@ -111,11 +113,17 @@ impl Relay {
             router: Arc::new(Router::new(max_routes)),
             state: Arc::new(StdMutex::new(State::default())),
             max_routes: max_routes.get(),
+            heartbeat_timeout: Duration::from_secs(90),
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    pub fn with_heartbeat_timeout(mut self, timeout: Duration) -> Self {
+        self.heartbeat_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     pub async fn serve(self) -> Result<(), Error> {
@@ -126,6 +134,7 @@ impl Relay {
             router,
             state,
             max_routes,
+            heartbeat_timeout,
         } = self;
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -143,8 +152,15 @@ impl Relay {
                     let state = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _ = handle_leg(
-                            stream, endpoint, registry, router, state, max_routes,
-                        ).await;
+                            stream,
+                            endpoint,
+                            registry,
+                            router,
+                            state,
+                            max_routes,
+                            heartbeat_timeout,
+                        )
+                        .await;
                     });
                 }
                 _ = ticker.tick() => {
@@ -203,6 +219,7 @@ async fn handle_leg(
     router: Arc<Router>,
     state: Arc<StdMutex<State>>,
     max_routes: usize,
+    heartbeat_timeout: Duration,
 ) -> Result<(), Error> {
     let membership: Membership = {
         let registry = registry.lock().map_err(|_| Error::State)?;
@@ -251,7 +268,14 @@ async fn handle_leg(
                     id: control_id,
                 };
                 let mut channel = channel;
-                let mut ignored = [0u8; 1];
+                let mut heartbeat = [0u8; 1];
+                let mut heartbeat_seen = false;
+                let mut last_heartbeat = std::time::Instant::now();
+                let poll = (heartbeat_timeout / 4)
+                    .max(Duration::from_millis(10))
+                    .min(Duration::from_secs(5));
+                let mut heartbeat_timer = tokio::time::interval(poll);
+                heartbeat_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
                         message = receiver.recv() => match message {
@@ -273,8 +297,18 @@ async fn handle_leg(
                             }
                             None => break,
                         },
-                        result = channel.read(&mut ignored) => match result {
-                            Ok(0) | Ok(_) | Err(_) => break,
+                        result = channel.read(&mut heartbeat) => match result {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if heartbeat[0] == CONTROL_HEARTBEAT => {
+                                heartbeat_seen = true;
+                                last_heartbeat = std::time::Instant::now();
+                            }
+                            Ok(_) => break,
+                        },
+                        _ = heartbeat_timer.tick(), if heartbeat_seen => {
+                            if last_heartbeat.elapsed() > heartbeat_timeout {
+                                break;
+                            }
                         },
                     }
                 }

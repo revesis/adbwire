@@ -1,7 +1,7 @@
 //! Outbound device-side runtime. No Android APIs, ADB parsing or enrollment.
 //! The platform adapter must revalidate a local debugging endpoint for every
 //! stream; the provider returns a fresh connected local socket.
-use adbwire_route::{DeviceId, RouteRequest, StreamId, WireRequest};
+use adbwire_route::{CONTROL_HEARTBEAT, DeviceId, RouteRequest, StreamId, WireRequest};
 use adbwire_transport::{AsyncChannel, Endpoint};
 use std::{
     io,
@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{oneshot, watch},
-    time::timeout,
+    time::{MissedTickBehavior, timeout},
 };
 
 #[cfg(test)]
@@ -170,6 +170,7 @@ pub struct DeviceRuntime {
     control_status: Option<Arc<ControlStatusHandler>>,
     handshake_timeout: Duration,
     retry: RetryPolicy,
+    heartbeat_interval: Duration,
 }
 
 impl DeviceRuntime {
@@ -212,6 +213,7 @@ impl DeviceRuntime {
             control_status: None,
             handshake_timeout: Duration::from_secs(5),
             retry: RetryPolicy::default(),
+            heartbeat_interval: Duration::from_secs(30),
         }
     }
 
@@ -250,6 +252,11 @@ impl DeviceRuntime {
         self
     }
 
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
     pub async fn run(self) -> Result<(), Error> {
         self.run_with_ready(None).await
     }
@@ -276,6 +283,7 @@ impl DeviceRuntime {
             control_status,
             handshake_timeout,
             retry,
+            heartbeat_interval,
         } = self;
         let mut attempt: u32 = 0;
         report_control(&control_status, ControlStatus::Connecting, None);
@@ -284,7 +292,7 @@ impl DeviceRuntime {
                 report_control(&control_status, ControlStatus::Stopped, None);
                 return Ok(());
             }
-            let mut control = match connect_control(
+            let control = match connect_control(
                 relay_addr,
                 device_id,
                 Arc::clone(&membership_endpoint),
@@ -316,7 +324,7 @@ impl DeviceRuntime {
                 }
             };
             let result = drive_control(
-                &mut control,
+                control,
                 relay_addr,
                 device_id,
                 Arc::clone(&membership_endpoint),
@@ -326,6 +334,7 @@ impl DeviceRuntime {
                 Arc::clone(&authorizer),
                 stream_error.clone(),
                 handshake_timeout,
+                heartbeat_interval,
                 &mut shutdown,
             )
             .await;
@@ -389,7 +398,7 @@ async fn connect_control(
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_control(
-    control: &mut AsyncChannel<TcpStream>,
+    control: AsyncChannel<TcpStream>,
     relay_addr: SocketAddr,
     device_id: DeviceId,
     membership_endpoint: Arc<Endpoint>,
@@ -399,18 +408,30 @@ async fn drive_control(
     authorizer: Arc<HostAuthorizer>,
     stream_error: Option<Arc<StreamErrorHandler>>,
     handshake_timeout: Duration,
+    heartbeat_interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), Error> {
+    let (mut reader, mut writer) = tokio::io::split(control);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + heartbeat_interval,
+        heartbeat_interval,
+    );
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let mut header = [0u8; 10];
         tokio::select! {
-            result = control.read_exact(&mut header) => {
+            result = reader.read_exact(&mut header) => {
                 result?;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
+                continue;
+            }
+            _ = heartbeat.tick() => {
+                writer.write_all(&[CONTROL_HEARTBEAT]).await?;
+                writer.flush().await?;
                 continue;
             }
         }
@@ -421,7 +442,7 @@ async fn drive_control(
             return Err(Error::Protocol);
         }
         let mut bridge_pin = vec![0u8; pin_len];
-        control.read_exact(&mut bridge_pin).await?;
+        reader.read_exact(&mut bridge_pin).await?;
         let membership_endpoint = Arc::clone(&membership_endpoint);
         let inner_endpoint = Arc::clone(&inner_endpoint);
         let local_provider = Arc::clone(&local_provider);

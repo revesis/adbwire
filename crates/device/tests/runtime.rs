@@ -247,6 +247,8 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
         calls.fetch_add(1, Ordering::SeqCst);
         std::net::TcpStream::connect(relay_address).map_err(DeviceError::Io)
     });
+    let connected = Arc::new(AtomicUsize::new(0));
+    let connected_sink = Arc::clone(&connected);
     let device_runtime = DeviceRuntime::new(
         relay_address,
         fixture.device_id,
@@ -256,13 +258,21 @@ async fn device_control_and_bridge_forward_loopback_traffic_end_to_end() {
     )
     .with_relay_provider(relay_provider)
     .with_authorizer(Arc::new(|_| true))
-    .with_handshake_timeout(Duration::from_secs(5));
+    .with_handshake_timeout(Duration::from_secs(5))
+    .with_heartbeat_interval(Duration::from_millis(10))
+    .with_control_status(Arc::new(move |status, _| {
+        if status == ControlStatus::Connected {
+            connected_sink.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
     let (ready_sender, ready_receiver) = oneshot::channel();
     let device_task = tokio::spawn(device_runtime.run_with_ready(Some(ready_sender)));
     timeout(Duration::from_secs(5), ready_receiver)
         .await
         .expect("device control registration timed out")
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(connected.load(Ordering::SeqCst), 1);
 
     let marker = b"adbwire-device-runtime-marker";
     for length in [8_000usize, 5_000] {
