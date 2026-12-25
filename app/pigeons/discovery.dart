@@ -85,6 +85,8 @@ enum WirelessDebuggingState { enabled, disabled, unknown }
 
 enum AdbdState { running, stopped, unknown }
 
+enum DeviceAgentPhase { stopped, connecting, connected, reconnecting, failed }
+
 enum UpdateInstallResult {
   started,
   permissionRequired,
@@ -102,6 +104,11 @@ class AdbdStatus {
   AdbdState state;
   int? port;
   bool localTcp;
+}
+
+class DeviceAgentStatus {
+  DeviceAgentStatus({required this.phase});
+  DeviceAgentPhase phase;
 }
 
 class NetworkSnapshot {
@@ -168,6 +175,7 @@ abstract class DiscoveryApi {
   String deviceAgentStartHint();
   void stopDeviceAgent();
   bool deviceAgentRunning();
+  DeviceAgentStatus deviceAgentState();
   String deviceAgentPendingApproval();
   bool approveDeviceAgentHost();
   bool denyDeviceAgentHost();

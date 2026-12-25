@@ -154,6 +154,8 @@ enum WirelessDebuggingState { enabled, disabled, unknown }
 
 enum AdbdState { running, stopped, unknown }
 
+enum DeviceAgentPhase { stopped, connecting, connected, reconnecting, failed }
+
 enum UpdateInstallResult {
   started,
   permissionRequired,
@@ -383,6 +385,46 @@ class AdbdStatus {
   }
 }
 
+class DeviceAgentStatus {
+  DeviceAgentStatus({required this.phase});
+
+  DeviceAgentPhase phase;
+
+  List<Object?> _toList() {
+    return <Object?>[phase];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static DeviceAgentStatus decode(Object result) {
+    result as List<Object?>;
+    return DeviceAgentStatus(phase: result[0]! as DeviceAgentPhase);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! DeviceAgentStatus || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(phase, other.phase);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'DeviceAgentStatus(phase: $phase)';
+  }
+}
+
 class NetworkSnapshot {
   NetworkSnapshot({
     required this.link,
@@ -483,23 +525,29 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is AdbdState) {
       buffer.putUint8(136);
       writeValue(buffer, value.index);
-    } else if (value is UpdateInstallResult) {
+    } else if (value is DeviceAgentPhase) {
       buffer.putUint8(137);
       writeValue(buffer, value.index);
-    } else if (value is DiscoveryReport) {
+    } else if (value is UpdateInstallResult) {
       buffer.putUint8(138);
-      writeValue(buffer, value.encode());
-    } else if (value is DemoSnapshot) {
+      writeValue(buffer, value.index);
+    } else if (value is DiscoveryReport) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is TimerSnapshot) {
+    } else if (value is DemoSnapshot) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is AdbdStatus) {
+    } else if (value is TimerSnapshot) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is NetworkSnapshot) {
+    } else if (value is AdbdStatus) {
       buffer.putUint8(142);
+      writeValue(buffer, value.encode());
+    } else if (value is DeviceAgentStatus) {
+      buffer.putUint8(143);
+      writeValue(buffer, value.encode());
+    } else if (value is NetworkSnapshot) {
+      buffer.putUint8(144);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -535,16 +583,21 @@ class _PigeonCodec extends StandardMessageCodec {
         return value == null ? null : AdbdState.values[value];
       case 137:
         final value = readValue(buffer) as int?;
-        return value == null ? null : UpdateInstallResult.values[value];
+        return value == null ? null : DeviceAgentPhase.values[value];
       case 138:
-        return DiscoveryReport.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : UpdateInstallResult.values[value];
       case 139:
-        return DemoSnapshot.decode(readValue(buffer)!);
+        return DiscoveryReport.decode(readValue(buffer)!);
       case 140:
-        return TimerSnapshot.decode(readValue(buffer)!);
+        return DemoSnapshot.decode(readValue(buffer)!);
       case 141:
-        return AdbdStatus.decode(readValue(buffer)!);
+        return TimerSnapshot.decode(readValue(buffer)!);
       case 142:
+        return AdbdStatus.decode(readValue(buffer)!);
+      case 143:
+        return DeviceAgentStatus.decode(readValue(buffer)!);
+      case 144:
         return NetworkSnapshot.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -987,6 +1040,24 @@ class DiscoveryApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as bool;
+  }
+
+  Future<DeviceAgentStatus> deviceAgentState() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.deviceAgentState$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as DeviceAgentStatus;
   }
 
   Future<String> deviceAgentPendingApproval() async {

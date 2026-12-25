@@ -53,7 +53,26 @@ pub type LocalProvider = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
 pub type RelayConnector = dyn Fn() -> Result<StdTcpStream, Error> + Send + Sync;
 pub type HostAuthorizer = dyn Fn(&[u8]) -> bool + Send + Sync;
 pub type StreamErrorHandler = dyn Fn(&Error) + Send + Sync;
-pub type ControlStatusHandler = dyn Fn(Option<&Error>) + Send + Sync;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlStatus {
+    Stopped,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed,
+}
+
+pub type ControlStatusHandler = dyn Fn(ControlStatus, Option<&Error>) + Send + Sync;
+
+fn report_control(
+    handler: &Option<Arc<ControlStatusHandler>>,
+    status: ControlStatus,
+    error: Option<&Error>,
+) {
+    if let Some(handler) = handler {
+        handler(status, error);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
@@ -259,8 +278,10 @@ impl DeviceRuntime {
             retry,
         } = self;
         let mut attempt: u32 = 0;
+        report_control(&control_status, ControlStatus::Connecting, None);
         loop {
             if *shutdown.borrow() {
+                report_control(&control_status, ControlStatus::Stopped, None);
                 return Ok(());
             }
             let mut control = match connect_control(
@@ -277,19 +298,17 @@ impl DeviceRuntime {
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(());
                     }
-                    if let Some(handler) = &control_status {
-                        handler(None);
-                    }
+                    report_control(&control_status, ControlStatus::Connected, None);
                     control
                 }
                 Err(error) => {
-                    if let Some(handler) = &control_status {
-                        handler(Some(&error));
-                    }
                     if !error.recoverable() {
+                        report_control(&control_status, ControlStatus::Failed, Some(&error));
                         return Err(error);
                     }
+                    report_control(&control_status, ControlStatus::Reconnecting, Some(&error));
                     if !wait_retry(&mut shutdown, retry.delay(attempt)).await {
+                        report_control(&control_status, ControlStatus::Stopped, None);
                         return Ok(());
                     }
                     attempt = attempt.saturating_add(1);
@@ -311,15 +330,18 @@ impl DeviceRuntime {
             )
             .await;
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    report_control(&control_status, ControlStatus::Stopped, None);
+                    return Ok(());
+                }
                 Err(error) => {
-                    if let Some(handler) = &control_status {
-                        handler(Some(&error));
-                    }
                     if !error.recoverable() {
+                        report_control(&control_status, ControlStatus::Failed, Some(&error));
                         return Err(error);
                     }
+                    report_control(&control_status, ControlStatus::Reconnecting, Some(&error));
                     if !wait_retry(&mut shutdown, retry.delay(attempt)).await {
+                        report_control(&control_status, ControlStatus::Stopped, None);
                         return Ok(());
                     }
                     attempt = attempt.saturating_add(1);

@@ -1,5 +1,5 @@
 use adbwire_bridge::{BridgeRuntime, BridgeStore};
-use adbwire_device::{DeviceRuntime, Error as DeviceError, RetryPolicy};
+use adbwire_device::{ControlStatus, DeviceRuntime, Error as DeviceError, RetryPolicy};
 use adbwire_identity::{self, Role};
 use adbwire_registry::{Enrollment, Registry};
 use adbwire_relay::Relay;
@@ -362,6 +362,8 @@ async fn device_control_reconnects_with_backoff_after_disconnect() {
         vec![fixture.ca.der().clone()],
         &fixture.bridge_member.spki(),
     );
+    let statuses = Arc::new(StdMutex::new(Vec::new()));
+    let status_sink = Arc::clone(&statuses);
     let runtime = DeviceRuntime::new(
         relay_address,
         fixture.device_id,
@@ -373,7 +375,10 @@ async fn device_control_reconnects_with_backoff_after_disconnect() {
         initial: Duration::from_millis(10),
         max: Duration::from_millis(40),
     })
-    .with_handshake_timeout(Duration::from_secs(2));
+    .with_handshake_timeout(Duration::from_secs(2))
+    .with_control_status(Arc::new(move |status, _| {
+        status_sink.lock().unwrap().push(status);
+    }));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ready_sender, ready_receiver) = oneshot::channel();
     let device_task = tokio::spawn(runtime.run_cancellable(Some(ready_sender), shutdown_rx));
@@ -395,6 +400,11 @@ async fn device_control_reconnects_with_backoff_after_disconnect() {
         .expect("device runtime did not stop")
         .unwrap();
     assert!(result.is_ok());
+    let observed = statuses.lock().unwrap().clone();
+    assert_eq!(observed.first(), Some(&ControlStatus::Connecting));
+    assert!(observed.contains(&ControlStatus::Connected));
+    assert!(observed.contains(&ControlStatus::Reconnecting));
+    assert_eq!(observed.last(), Some(&ControlStatus::Stopped));
     relay_task.abort();
     let _ = relay_task.await;
 }

@@ -2,7 +2,8 @@
 //! are not implemented; config and certificates are explicit local development
 //! inputs. The Kotlin connector owns fresh local endpoint validation per stream.
 use adbwire_device::{
-    DeviceRuntime, Error as DeviceError, HostAuthorizer, LocalProvider, RelayConnector,
+    ControlStatus, DeviceRuntime, Error as DeviceError, HostAuthorizer, LocalProvider,
+    RelayConnector,
 };
 use adbwire_enroll::{EnrollPayload, enroll};
 use adbwire_identity::Role;
@@ -25,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -38,6 +39,12 @@ const MAX_DER_BYTES: u64 = 64 * 1024;
 const MAX_PIN_BYTES: usize = 4096;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+const PHASE_STOPPED: u8 = 0;
+const PHASE_CONNECTING: u8 = 1;
+const PHASE_CONNECTED: u8 = 2;
+const PHASE_RECONNECTING: u8 = 3;
+const PHASE_FAILED: u8 = 4;
+static DEVICE_AGENT_PHASE: AtomicU8 = AtomicU8::new(PHASE_STOPPED);
 static STATE: LazyLock<Mutex<Option<Running>>> = LazyLock::new(|| Mutex::new(None));
 static LAST_ERROR: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 
@@ -475,26 +482,56 @@ fn start_agent_inner(
     .with_stream_error(Arc::new(|error| {
         set_runtime_error(format!("forward:{error:?}"));
     }))
-    .with_control_status(Arc::new(|status| match status {
-        Some(error) => set_runtime_error(format!("control:{error:?}")),
-        None => clear_runtime_error(),
+    .with_control_status(Arc::new(|status, error| {
+        match status {
+            ControlStatus::Connecting | ControlStatus::Connected | ControlStatus::Stopped => {
+                clear_runtime_error();
+            }
+            ControlStatus::Reconnecting | ControlStatus::Failed => {
+                if let Some(error) = error {
+                    set_runtime_error(format!("control:{error:?}"));
+                }
+            }
+        }
+        let phase = match status {
+            ControlStatus::Stopped => PHASE_STOPPED,
+            ControlStatus::Connecting => PHASE_CONNECTING,
+            ControlStatus::Connected => PHASE_CONNECTED,
+            ControlStatus::Reconnecting => PHASE_RECONNECTING,
+            ControlStatus::Failed => PHASE_FAILED,
+        };
+        DEVICE_AGENT_PHASE.store(phase, Ordering::SeqCst);
     }));
     let (shutdown, shutdown_rx) = watch::channel(false);
+    clear_runtime_error();
+    DEVICE_AGENT_PHASE.store(PHASE_CONNECTING, Ordering::SeqCst);
     RUNNING.store(true, Ordering::SeqCst);
     let thread = std::thread::Builder::new()
         .name("adbwire-device".into())
         .spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
+            let result = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map(|runtime| runtime.block_on(agent.run_cancellable(None, shutdown_rx)));
-            if let Err(error) = result {
-                set_runtime_error(format!("control:{error:?}"));
+            {
+                Ok(runtime) => runtime.block_on(agent.run_cancellable(None, shutdown_rx)),
+                Err(error) => Err(DeviceError::Io(error)),
+            };
+            match result {
+                Ok(()) => {
+                    if DEVICE_AGENT_PHASE.load(Ordering::SeqCst) != PHASE_FAILED {
+                        DEVICE_AGENT_PHASE.store(PHASE_STOPPED, Ordering::SeqCst);
+                    }
+                }
+                Err(error) => {
+                    set_runtime_error(format!("control:{error:?}"));
+                    DEVICE_AGENT_PHASE.store(PHASE_FAILED, Ordering::SeqCst);
+                }
             }
             RUNNING.store(false, Ordering::SeqCst);
         })
         .map_err(|_| {
             RUNNING.store(false, Ordering::SeqCst);
+            DEVICE_AGENT_PHASE.store(PHASE_STOPPED, Ordering::SeqCst);
             "thread"
         })?;
     *STATE.lock().map_err(|_| "state")? = Some(Running { shutdown, thread });
@@ -584,16 +621,19 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_stopDeviceAgent(
     _: JNIEnv,
     _: JObject,
 ) -> jboolean {
+    let failed = DEVICE_AGENT_PHASE.load(Ordering::SeqCst) == PHASE_FAILED;
     let Ok(mut state) = STATE.lock() else {
         return 0;
     };
-    let Some(running) = state.take() else {
-        RUNNING.store(false, Ordering::SeqCst);
-        return 1;
-    };
-    let _ = running.shutdown.send(true);
-    let _ = running.thread.join();
+    if let Some(running) = state.take() {
+        let _ = running.shutdown.send(true);
+        let _ = running.thread.join();
+    }
     RUNNING.store(false, Ordering::SeqCst);
+    if !failed {
+        DEVICE_AGENT_PHASE.store(PHASE_STOPPED, Ordering::SeqCst);
+        clear_runtime_error();
+    }
     1
 }
 
@@ -603,6 +643,14 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentRunning(
     _: JObject,
 ) -> jboolean {
     RUNNING.load(Ordering::SeqCst).into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentState(
+    _: JNIEnv,
+    _: JObject,
+) -> jint {
+    jint::from(DEVICE_AGENT_PHASE.load(Ordering::SeqCst))
 }
 
 #[unsafe(no_mangle)]

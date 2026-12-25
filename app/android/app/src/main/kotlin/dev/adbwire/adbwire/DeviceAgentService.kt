@@ -51,19 +51,28 @@ class DeviceAgentService : Service() {
     private var lastAgentError: String? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lastPhase: DeviceAgentPhase? = null
     private val approvalPoller = object : Runnable {
         override fun run() {
             if (!polling) return
+            val phase = DeviceAgent.status().phase
+            if (phase == DeviceAgentPhase.STOPPED || phase == DeviceAgentPhase.FAILED) {
+                polling = false
+                Log.w("AdbwireAgent", "runtime stopped: " + DeviceAgent.lastError())
+                stopSelf()
+                return
+            }
             if (!DeviceAgent.isRunning()) {
                 polling = false
                 Log.w("AdbwireAgent", "runtime stopped: " + DeviceAgent.lastError())
                 stopSelf()
                 return
             }
+            updateAgentNotification(phase)
             val error = DeviceAgent.lastError()
             if (error.isNotEmpty() && error != lastAgentError) {
                 lastAgentError = error
-                android.util.Log.w("AdbwireAgent", "runtime: $error")
+                Log.w("AdbwireAgent", "runtime: $error")
             }
             val pending = DeviceAgent.pendingApproval().orEmpty()
             if (pending.isNotEmpty()) {
@@ -77,6 +86,39 @@ class DeviceAgentService : Service() {
             }
             handler.postDelayed(this, 500)
         }
+    }
+
+    private fun phaseText(phase: DeviceAgentPhase): String = when (phase) {
+        DeviceAgentPhase.CONNECTING -> "Connecting to relay…"
+        DeviceAgentPhase.CONNECTED -> "Connected to relay · device agent active"
+        DeviceAgentPhase.RECONNECTING -> "Reconnecting to relay…"
+        DeviceAgentPhase.STOPPED, DeviceAgentPhase.FAILED -> "Device agent stopped"
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val open = PendingIntent.getActivity(
+            this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        val stop = PendingIntent.getService(
+            this, 3,
+            Intent(this, DeviceAgentService::class.java).setAction(STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("adbwire · device agent")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .build()
+    }
+
+    private fun updateAgentNotification(phase: DeviceAgentPhase) {
+        if (phase == lastPhase) return
+        lastPhase = phase
+        if (phase == DeviceAgentPhase.STOPPED || phase == DeviceAgentPhase.FAILED) return
+        runCatching { startForeground(102, buildNotification(phaseText(phase))) }
     }
 
     private fun acquireLocks() {
@@ -156,24 +198,8 @@ class DeviceAgentService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val open = PendingIntent.getActivity(
-            this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
-        )
-        val stop = PendingIntent.getService(
-            this, 3,
-            Intent(this, DeviceAgentService::class.java).setAction(STOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("adbwire · device agent")
-            .setContentText("Relay device session active")
-            .setContentIntent(open)
-            .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
-            .build()
         try {
-            startForeground(102, notification)
+            startForeground(102, buildNotification("Starting device agent…"))
         } catch (_: RuntimeException) {
             stopSelf()
             return START_NOT_STICKY
@@ -192,6 +218,8 @@ class DeviceAgentService : Service() {
             return START_NOT_STICKY
         }
         acquireLocks()
+        lastPhase = null
+        updateAgentNotification(DeviceAgent.status().phase)
         if (!polling) {
             polling = true
             handler.post(approvalPoller)

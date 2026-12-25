@@ -11,6 +11,7 @@ internal object NativeCore {
     external fun startDeviceAgent(configPath: String, connector: LocalAdbConnector): Boolean
     external fun stopDeviceAgent(): Boolean
     external fun deviceAgentRunning(): Boolean
+    external fun deviceAgentState(): Int
     external fun deviceAgentLastError(): String
     external fun deviceAgentPendingApproval(): String
     external fun deviceAgentApproveHost(): Boolean

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'discovery.g.dart';
@@ -417,22 +419,64 @@ class SettingsPanel extends StatefulWidget {
 }
 
 class _SettingsPanelState extends State<SettingsPanel> {
-  bool? _agentRunning;
+  DeviceAgentStatus? _agentStatus;
+  bool _agentRefreshing = false;
+  bool _agentBusy = false;
+  Timer? _agentPoll;
 
   @override
   void initState() {
     super.initState();
     refreshAgent();
+    _agentPoll = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => refreshAgent(),
+    );
   }
 
-  Future<void> refreshAgent() async {
+  @override
+  void dispose() {
+    _agentPoll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> refreshAgent({bool force = false}) async {
+    if (_agentRefreshing && !force) return;
+    _agentRefreshing = true;
     try {
-      final running = await widget.api.deviceAgentRunning();
-      if (mounted) setState(() => _agentRunning = running);
+      final status = await widget.api.deviceAgentState();
+      if (mounted && _agentStatus?.phase != status.phase) {
+        setState(() => _agentStatus = status);
+      }
     } catch (_) {
-      if (mounted) setState(() => _agentRunning = false);
+      if (mounted && _agentStatus?.phase != DeviceAgentPhase.stopped) {
+        setState(
+          () =>
+              _agentStatus = DeviceAgentStatus(phase: DeviceAgentPhase.stopped),
+        );
+      }
+    } finally {
+      _agentRefreshing = false;
     }
   }
+
+  DeviceAgentPhase? get agentPhase => _agentStatus?.phase;
+
+  bool get agentActive => switch (agentPhase) {
+    DeviceAgentPhase.connecting ||
+    DeviceAgentPhase.connected ||
+    DeviceAgentPhase.reconnecting => true,
+    _ => false,
+  };
+
+  String get agentLabel => switch (agentPhase) {
+    null => 'Checking…',
+    DeviceAgentPhase.stopped => 'Stopped',
+    DeviceAgentPhase.connecting => 'Connecting…',
+    DeviceAgentPhase.connected => 'Connected',
+    DeviceAgentPhase.reconnecting => 'Offline · reconnecting…',
+    DeviceAgentPhase.failed => 'Failed · stopped',
+  };
 
   Future<void> importAgent() async {
     try {
@@ -495,8 +539,11 @@ class _SettingsPanelState extends State<SettingsPanel> {
   }
 
   Future<void> toggleAgent() async {
+    if (_agentBusy) return;
+    final active = agentActive;
+    setState(() => _agentBusy = true);
     try {
-      if (_agentRunning == true) {
+      if (active) {
         await widget.api.stopDeviceAgent();
       } else if (!await widget.api.startDeviceAgent()) {
         String hint = '';
@@ -518,14 +565,29 @@ class _SettingsPanelState extends State<SettingsPanel> {
         }
         return;
       }
-      await refreshAgent();
-      for (var i = 0; i < 8 && _agentRunning != true; i++) {
+      await refreshAgent(force: true);
+      for (var i = 0; i < 8; i++) {
+        final phase = _agentStatus?.phase;
+        final settled = active
+            ? phase == DeviceAgentPhase.stopped ||
+                  phase == DeviceAgentPhase.failed
+            : phase == DeviceAgentPhase.connecting ||
+                  phase == DeviceAgentPhase.connected ||
+                  phase == DeviceAgentPhase.reconnecting;
+        if (settled) break;
         await Future<void>.delayed(const Duration(milliseconds: 150));
         if (!mounted) return;
-        await refreshAgent();
+        await refreshAgent(force: true);
       }
     } catch (_) {
-      if (mounted) setState(() => _agentRunning = false);
+      if (mounted) {
+        setState(
+          () =>
+              _agentStatus = DeviceAgentStatus(phase: DeviceAgentPhase.stopped),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _agentBusy = false);
     }
   }
 
@@ -586,10 +648,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
       ListTile(
         leading: const Icon(Icons.person_search),
         title: const Text('Device agent'),
-        subtitle: Text(_agentRunning == true ? 'Running' : 'Stopped'),
+        subtitle: Text(agentLabel),
         trailing: OutlinedButton(
-          onPressed: toggleAgent,
-          child: Text(_agentRunning == true ? 'Stop' : 'Start'),
+          onPressed: _agentBusy ? null : toggleAgent,
+          child: Text(agentActive ? 'Stop' : 'Start'),
         ),
       ),
       ListTile(

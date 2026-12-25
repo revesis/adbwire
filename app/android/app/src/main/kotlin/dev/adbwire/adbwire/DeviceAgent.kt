@@ -13,6 +13,14 @@ internal object DeviceAgent {
 
     fun isRunning(): Boolean = NativeCore.deviceAgentRunning()
 
+    fun status(): DeviceAgentStatus = when (NativeCore.deviceAgentState()) {
+        1 -> DeviceAgentStatus(DeviceAgentPhase.CONNECTING)
+        2 -> DeviceAgentStatus(DeviceAgentPhase.CONNECTED)
+        3 -> DeviceAgentStatus(DeviceAgentPhase.RECONNECTING)
+        4 -> DeviceAgentStatus(DeviceAgentPhase.FAILED)
+        else -> DeviceAgentStatus(DeviceAgentPhase.STOPPED)
+    }
+
     fun lastError(): String = NativeCore.deviceAgentLastError()
 
     fun pendingApproval(): String? = NativeCore.deviceAgentPendingApproval().takeIf { it.isNotEmpty() }

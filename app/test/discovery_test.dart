@@ -137,7 +137,7 @@ class FakeDiscovery extends DiscoveryApi {
     reason = TimerReason.appStop;
   }
 
-  bool agentRunning = false;
+  DeviceAgentPhase agentPhase = DeviceAgentPhase.stopped;
   String pendingApprovalPin = '';
   int approveCalls = 0;
   int denyCalls = 0;
@@ -161,13 +161,26 @@ class FakeDiscovery extends DiscoveryApi {
   @override
   Future<bool> importBootstrap() async => false;
   @override
-  Future<bool> startDeviceAgent() async => agentRunning = true;
+  Future<bool> startDeviceAgent() async {
+    agentPhase = DeviceAgentPhase.connecting;
+    return true;
+  }
+
   @override
   Future<String> deviceAgentStartHint() async => '';
   @override
-  Future<void> stopDeviceAgent() async => agentRunning = false;
+  Future<void> stopDeviceAgent() async {
+    agentPhase = DeviceAgentPhase.stopped;
+  }
+
   @override
-  Future<bool> deviceAgentRunning() async => agentRunning;
+  Future<bool> deviceAgentRunning() async =>
+      agentPhase == DeviceAgentPhase.connecting ||
+      agentPhase == DeviceAgentPhase.connected ||
+      agentPhase == DeviceAgentPhase.reconnecting;
+  @override
+  Future<DeviceAgentStatus> deviceAgentState() async =>
+      DeviceAgentStatus(phase: agentPhase);
   @override
   Future<String> deviceAgentPendingApproval() async => pendingApprovalPin;
   @override
@@ -828,6 +841,24 @@ void main() {
       expect(find.text('Open Wireless debugging'), findsNothing);
     },
   );
+
+  testWidgets('device agent shows connection state and refreshes', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()..agentPhase = DeviceAgentPhase.connected;
+    await openSettings(tester, api);
+    expect(find.text('Connected'), findsOneWidget);
+    expect(find.text('Stop'), findsOneWidget);
+    api.agentPhase = DeviceAgentPhase.reconnecting;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(find.text('Offline · reconnecting…'), findsOneWidget);
+    api.agentPhase = DeviceAgentPhase.stopped;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(find.text('Stopped'), findsOneWidget);
+    expect(find.text('Start'), findsOneWidget);
+  });
 
   testWidgets('enrollment QR deep link enrolls and opens settings', (
     tester,

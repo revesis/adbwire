@@ -389,6 +389,8 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override fun deviceAgentRunning(): Boolean = DeviceAgent.isRunning()
 
+    override fun deviceAgentState(): DeviceAgentStatus = DeviceAgent.status()
+
     override fun deviceAgentPendingApproval(): String = DeviceAgent.pendingApproval().orEmpty()
 
     override fun approveDeviceAgentHost(): Boolean = DeviceAgent.approveHost()
