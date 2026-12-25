@@ -1,6 +1,9 @@
 //! Android JNI device agent controller. Production enrollment and UI lifecycle
 //! are not implemented; config and certificates are explicit local development
 //! inputs. The Kotlin connector owns fresh local endpoint validation per stream.
+use crate::hosts::{
+    HostTrust, POLICY_ALLOW_WHILE_RUNNING, POLICY_ASK, POLICY_BLOCKED, RequestDecision,
+};
 use adbwire_device::{
     ControlStatus, DeviceRuntime, Error as DeviceError, HostAuthorizer, LocalProvider,
     RelayConnector,
@@ -18,6 +21,7 @@ use jni::{
 use rustls_pki_types::CertificateDer;
 use serde::Deserialize;
 use std::{
+    collections::HashSet,
     fs::File,
     io::Read,
     net::{SocketAddr, ToSocketAddrs},
@@ -57,6 +61,45 @@ struct PendingApproval {
 static PENDING_APPROVAL: LazyLock<Mutex<Option<PendingApproval>>> =
     LazyLock::new(|| Mutex::new(None));
 static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
+static ALLOWED_WHILE_RUNNING: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn clear_runtime_allowances() {
+    if let Ok(mut allowed) = ALLOWED_WHILE_RUNNING.lock() {
+        allowed.clear();
+    }
+}
+
+fn is_allowed_while_running(pin_hex: &str) -> bool {
+    RUNNING.load(Ordering::SeqCst)
+        && ALLOWED_WHILE_RUNNING
+            .lock()
+            .map(|allowed| allowed.contains(pin_hex))
+            .unwrap_or(false)
+}
+
+fn cancel_pending_for(pin_hex: &str) {
+    let pending = PENDING_APPROVAL.lock().ok().and_then(|mut pending| {
+        if pending
+            .as_ref()
+            .is_some_and(|value| value.pin_hex == pin_hex)
+        {
+            pending.take()
+        } else {
+            None
+        }
+    });
+    if let Some(pending) = pending {
+        let _ = pending.reply.try_send(false);
+    }
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 fn encode_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -79,8 +122,18 @@ impl Drop for ApprovalGuard {
     }
 }
 
-fn android_authorizer() -> Arc<HostAuthorizer> {
-    Arc::new(|pin: &[u8]| {
+fn android_authorizer(trust: HostTrust) -> Arc<HostAuthorizer> {
+    Arc::new(move |pin: &[u8]| {
+        let pin_hex = encode_hex(pin);
+        let decision = match trust.decision(&pin_hex, is_allowed_while_running(&pin_hex)) {
+            Ok(decision) => decision,
+            Err(_) => return false,
+        };
+        match decision {
+            RequestDecision::Deny => return false,
+            RequestDecision::Allow => return true,
+            RequestDecision::Ask => {}
+        }
         let id = NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed).max(1);
         let (reply, receiver) = mpsc::sync_channel(1);
         {
@@ -92,13 +145,19 @@ fn android_authorizer() -> Arc<HostAuthorizer> {
             }
             *pending = Some(PendingApproval {
                 id,
-                pin_hex: encode_hex(pin),
+                pin_hex: pin_hex.clone(),
                 reply,
             });
         }
         let _guard = ApprovalGuard(id);
-        receiver
+        let approved = receiver
             .recv_timeout(Duration::from_secs(30))
+            .unwrap_or(false);
+        if !approved {
+            return false;
+        }
+        trust
+            .record_approval(&pin_hex, now_seconds())
             .unwrap_or(false)
     })
 }
@@ -169,6 +228,20 @@ fn parse_config(text: &str) -> Result<Config, &'static str> {
         return Err("config_name");
     }
     Ok(config)
+}
+
+fn trust_for_config(config_path: &Path) -> Result<Option<HostTrust>, &'static str> {
+    match std::fs::metadata(config_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("config_io"),
+        Ok(meta) if !meta.is_file() => return Err("config_io"),
+        Ok(_) => {}
+    }
+    let bytes = read_bounded(config_path, MAX_CONFIG_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "config_encoding")?;
+    let config: Config = serde_json::from_str(text).map_err(|_| "config_schema")?;
+    let pin = decode_hex(&config.bridge_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
+    HostTrust::new(config_path, &encode_hex(&pin)).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,6 +517,7 @@ fn start_agent_inner(
     let device_id = DeviceId::from_bytes(device_bytes).map_err(|_| "config_device")?;
     let relay_pin = decode_hex(&config.relay_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
     let bridge_pin = decode_hex(&config.bridge_pin, MAX_PIN_BYTES).ok_or("config_pin")?;
+    let trust = HostTrust::new(Path::new(config_path), &encode_hex(&bridge_pin))?;
     let (relay_host, relay_port) = relay_target(&config.relay)?;
     // Android's relay provider selects and binds the network per connection.
     let relay_address = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -478,7 +552,7 @@ fn start_agent_inner(
         jni_provider(Arc::clone(&jni)),
     )
     .with_relay_provider(jni_relay_provider(jni, relay_host, relay_port))
-    .with_authorizer(android_authorizer())
+    .with_authorizer(android_authorizer(trust))
     .with_stream_error(Arc::new(|error| {
         set_runtime_error(format!("forward:{error:?}"));
     }))
@@ -504,6 +578,7 @@ fn start_agent_inner(
     }));
     let (shutdown, shutdown_rx) = watch::channel(false);
     clear_runtime_error();
+    clear_runtime_allowances();
     DEVICE_AGENT_PHASE.store(PHASE_CONNECTING, Ordering::SeqCst);
     RUNNING.store(true, Ordering::SeqCst);
     let thread = std::thread::Builder::new()
@@ -527,6 +602,7 @@ fn start_agent_inner(
                     DEVICE_AGENT_PHASE.store(PHASE_FAILED, Ordering::SeqCst);
                 }
             }
+            clear_runtime_allowances();
             RUNNING.store(false, Ordering::SeqCst);
         })
         .map_err(|_| {
@@ -604,6 +680,104 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_deviceAgentDenyHost(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_pairedHosts(
+    mut env: JNIEnv,
+    _: JObject,
+    config_path: JString,
+) -> jstring {
+    let Ok(path) = env.get_string(&config_path) else {
+        return std::ptr::null_mut();
+    };
+    let path: String = path.into();
+    let result = (|| -> Result<String, &'static str> {
+        let Some(trust) = trust_for_config(Path::new(&path))? else {
+            return Ok("[]".to_string());
+        };
+        let allowed = is_allowed_while_running(trust.pin_hex());
+        let hosts = trust.list(allowed)?;
+        let values: Vec<_> = hosts
+            .into_iter()
+            .map(|host| {
+                serde_json::json!({
+                    "pinHex": host.pin_hex,
+                    "fingerprint": host.fingerprint,
+                    "policy": match host.policy {
+                        POLICY_BLOCKED => "blocked",
+                        POLICY_ALLOW_WHILE_RUNNING => "allowWhileRunning",
+                        _ => "ask",
+                    },
+                    "lastApprovedAt": host.last_approved_at,
+                })
+            })
+            .collect();
+        serde_json::to_string(&values).map_err(|_| "host_json")
+    })();
+    match result {
+        Ok(text) => env
+            .new_string(text)
+            .map(|output| output.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_setHostPolicy(
+    mut env: JNIEnv,
+    _: JObject,
+    config_path: JString,
+    pin_hex: JString,
+    policy: jint,
+) -> jboolean {
+    let Ok(path) = env.get_string(&config_path) else {
+        return 0;
+    };
+    let Ok(pin) = env.get_string(&pin_hex) else {
+        return 0;
+    };
+    let path: String = path.into();
+    let pin: String = pin.into();
+    let applied = (|| -> Result<bool, &'static str> {
+        let Some(trust) = trust_for_config(Path::new(&path))? else {
+            return Ok(false);
+        };
+        if !trust.matches_pin(&pin) {
+            return Ok(false);
+        }
+        match policy {
+            POLICY_ASK => {
+                trust.set_blocked(false)?;
+                if let Ok(mut allowed) = ALLOWED_WHILE_RUNNING.lock() {
+                    allowed.remove(trust.pin_hex());
+                }
+                Ok(true)
+            }
+            POLICY_ALLOW_WHILE_RUNNING => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                trust.set_blocked(false)?;
+                if let Ok(mut allowed) = ALLOWED_WHILE_RUNNING.lock() {
+                    allowed.insert(trust.pin_hex().to_string());
+                }
+                Ok(true)
+            }
+            POLICY_BLOCKED => {
+                trust.set_blocked(true)?;
+                if let Ok(mut allowed) = ALLOWED_WHILE_RUNNING.lock() {
+                    allowed.remove(trust.pin_hex());
+                }
+                cancel_pending_for(trust.pin_hex());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    })()
+    .unwrap_or(false);
+    applied.into()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_enrollDevice(
     mut env: JNIEnv,
     _: JObject,
@@ -629,6 +803,7 @@ pub extern "system" fn Java_dev_adbwire_adbwire_NativeCore_stopDeviceAgent(
         let _ = running.shutdown.send(true);
         let _ = running.thread.join();
     }
+    clear_runtime_allowances();
     RUNNING.store(false, Ordering::SeqCst);
     if !failed {
         DEVICE_AGENT_PHASE.store(PHASE_STOPPED, Ordering::SeqCst);

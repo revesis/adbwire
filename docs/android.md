@@ -91,11 +91,21 @@ The heartbeat keeps NAT mappings and the nginx stream proxy from expiring idle c
 
 On a physical API 30 device, a new adbwire connection produced the informational notification (no Approve action present in the notification) and the in-app overlay with the full 88-character bridge SPKI. Tapping Approve inside the app completed stock `adb` shell (`inapp-t2-ok`). The in-app Deny path and expiry behavior are covered by widget and Rust authorizer tests; physical Deny and timeout taps were not separately automated.
 
+### Paired host trust and policy
+
+The device agent configuration pins one bridge SPKI (`bridge_pin`). The Devices screen reads that pinned host and its private trust record through JNI, displaying the SPKI SHA-256 fingerprint, the complete bridge SPKI hex, the current policy and the last approved session time. The configured pin is always the only bridge identity eligible for a prompt: any other relay-forwarded pin is denied without prompting, and the end-to-end TLS handshake independently pins the same bridge SPKI.
+
+Session policy defaults to **Ask every time**, which keeps the existing 30-second explicit in-app approval overlay for every stream. **Allow while running** auto-approves streams from that host only while the current user-started `DeviceRuntime` is active; the allowance is process-local, requires a running agent to enable, and is cleared on runtime start, stop, failure or service destruction. **Block host** denies all requests from the pinned host without prompting, cancels any pending approval for it and persists the block; switching back to Ask re-enables explicit prompts. Approval updates `last_approved_at` only after the record is rechecked against a still-unblocked store.
+
+Records live in app-private `device-hosts.json` beside the agent configuration, written atomically with mode 0600. A missing file means default ask; a corrupt, oversized, symlinked or non-0600 file fails closed: the authorizer denies requests and Devices shows an explicit unavailable state instead of an empty list. Host approval remains separate from native Android ADB authorization; pairing or policy never replaces Android's own debugging confirmation.
+
+**Host evidence:** `cargo test --locked -p adbwire-android` covers default host listing and SPKI fingerprinting, wrong-pin denial, approval persistence with mode 0600, blocking, corruption and unsafe-permission failure. Flutter widget tests cover the paired-host card, full fingerprint/key dialog, policy changes, the running-agent prerequisite for Allow while running, unavailable/retry states and empty enrollment guidance.
+
 The Settings screen has a **Scan enrollment QR** action backed by the camera/ML Kit scanner plugin. It accepts `adbwire://enroll?d=<base64url(gzip(minified bootstrap))>` or `adbwire-enroll:v1:<payload>`, bounds the compressed and decompressed sizes, writes the bootstrap JSON to app-private `device-enroll.json` mode 0600, generates keys/CSRs in app storage, redeems the invite over the server-authenticated enrollment TLS listener and writes the final agent configuration; a matching `adbwire://enroll` deep link can also open the app from an external scanner. The older Enrollment file picker/Enroll action remain as fallbacks.
 
 `adbwire device-enroll` now generates the complete development device bundle (keys, certificates, CA and `device-agent.json`) through the private admin socket so manual certificate/SQLite assembly is no longer needed; the output still has to be copied into the app private directory in this development build.
 
-The Settings screen now exposes Device agent status and Start/Stop. Without a valid development configuration the start reports that configuration is unavailable. This is only a development entry: no enrollment, host approval or paired-host UI exists yet, and no physical-device service test has been performed.
+The Settings screen now exposes Device agent status and Start/Stop. Without a valid development configuration the start reports that configuration is unavailable. Enrollment through QR or file, in-app host approval and the paired-host policy UI are implemented; device evidence for the device agent service and approval path is recorded below.
 
 ## Device agent JNI adapter
 

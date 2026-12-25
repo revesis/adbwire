@@ -138,6 +138,10 @@ class FakeDiscovery extends DiscoveryApi {
   }
 
   DeviceAgentPhase agentPhase = DeviceAgentPhase.stopped;
+  List<PairedHost> hosts = [];
+  bool hostsUnavailable = false;
+  List<(String, HostPolicy)> policyCalls = [];
+  bool policyResult = true;
   String pendingApprovalPin = '';
   int approveCalls = 0;
   int denyCalls = 0;
@@ -196,6 +200,33 @@ class FakeDiscovery extends DiscoveryApi {
     denyCalls++;
     if (pendingApprovalPin.isEmpty) return false;
     pendingApprovalPin = '';
+    return true;
+  }
+
+  @override
+  Future<List<PairedHost>> pairedHosts() async {
+    if (hostsUnavailable) {
+      throw PlatformException(code: 'hosts-unavailable');
+    }
+    return hosts;
+  }
+
+  @override
+  Future<bool> setHostPolicy(String pinHex, HostPolicy policy) async {
+    policyCalls.add((pinHex, policy));
+    if (!policyResult) return false;
+    hosts = [
+      for (final host in hosts)
+        if (host.pinHex == pinHex)
+          PairedHost(
+            pinHex: host.pinHex,
+            fingerprint: host.fingerprint,
+            policy: policy,
+            lastApprovedAt: host.lastApprovedAt,
+          )
+        else
+          host,
+    ];
     return true;
   }
 
@@ -269,6 +300,13 @@ Future<void> checkUpdateInSettings(
   await tester.tap(find.text('Check'));
   await tester.pumpAndSettle();
 }
+
+Finder hostMenuItem(String label) => find.ancestor(
+  of: find.text(label),
+  matching: find.byWidgetPredicate(
+    (widget) => widget is CheckedPopupMenuItem<HostPolicy>,
+  ),
+);
 
 void main() {
   testWidgets('TCP confirmation is explicit and consumes the candidate', (
@@ -479,6 +517,115 @@ void main() {
       tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
       ThemeMode.dark,
     );
+  });
+
+  testWidgets('devices lists paired host, shows identity, and changes policy', (
+    tester,
+  ) async {
+    final pin = List.filled(44, 'ab').join();
+    final fingerprint = 'sha256:${List.filled(32, '1a').join()}';
+    final api = FakeDiscovery()
+      ..agentPhase = DeviceAgentPhase.connected
+      ..hosts = [
+        PairedHost(
+          pinHex: pin,
+          fingerprint: fingerprint,
+          policy: HostPolicy.ask,
+          lastApprovedAt: 0,
+        ),
+      ];
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Devices'));
+    await tester.pumpAndSettle();
+    expect(find.text('Paired host'), findsOneWidget);
+    expect(find.text(fingerprint), findsOneWidget);
+    expect(find.text('Ask every time'), findsOneWidget);
+    expect(find.text('No session approved yet'), findsOneWidget);
+    expect(find.text('No paired hosts'), findsNothing);
+
+    await tester.tap(find.text('Paired host'));
+    await tester.pumpAndSettle();
+    expect(find.text('Host identity'), findsOneWidget);
+    expect(find.text(pin), findsOneWidget);
+    expect(find.text(fingerprint), findsNWidgets(2));
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Host actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(hostMenuItem('Block host'));
+    await tester.pumpAndSettle();
+    expect(api.policyCalls.last, (pin, HostPolicy.blocked));
+    expect(find.text('Blocked · requests denied'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Host actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(hostMenuItem('Allow while running'));
+    await tester.pumpAndSettle();
+    expect(api.policyCalls.last, (pin, HostPolicy.allowWhileRunning));
+    expect(find.text('Allowed while device agent runs'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Host actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(hostMenuItem('Ask every time'));
+    await tester.pumpAndSettle();
+    expect(api.policyCalls.last, (pin, HostPolicy.ask));
+    expect(find.text('Ask every time'), findsOneWidget);
+  });
+
+  testWidgets('allow while running requires the device agent', (tester) async {
+    final pin = List.filled(44, 'cd').join();
+    final api = FakeDiscovery()
+      ..hosts = [
+        PairedHost(
+          pinHex: pin,
+          fingerprint: 'sha256:${List.filled(32, '2b').join()}',
+          policy: HostPolicy.ask,
+          lastApprovedAt: 0,
+        ),
+      ];
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Devices'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Host actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(hostMenuItem('Allow while running'));
+    await tester.pumpAndSettle();
+    expect(api.policyCalls, isEmpty);
+    expect(
+      find.text('Start the device agent to allow this host while it runs.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('host trust failure is explicit and retry recovers', (
+    tester,
+  ) async {
+    final api = FakeDiscovery()..hostsUnavailable = true;
+    await tester.pumpWidget(ProbeApp(api: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Devices'));
+    await tester.pumpAndSettle();
+    expect(find.text('Host trust unavailable'), findsOneWidget);
+    expect(find.text('No paired hosts'), findsNothing);
+    api
+      ..hostsUnavailable = false
+      ..hosts = [
+        PairedHost(
+          pinHex: List.filled(44, 'ef').join(),
+          fingerprint: 'sha256:${List.filled(32, '3c').join()}',
+          policy: HostPolicy.blocked,
+          lastApprovedAt: 123,
+        ),
+      ];
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(find.text('Host trust unavailable'), findsNothing);
+    expect(find.text('Paired host'), findsOneWidget);
+    expect(find.text('Blocked · requests denied'), findsOneWidget);
+    expect(find.textContaining('Last approved'), findsOneWidget);
   });
 
   testWidgets('home shows only the last debugging check', (tester) async {

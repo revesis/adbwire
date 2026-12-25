@@ -350,6 +350,20 @@ enum class DeviceAgentPhase(val raw: Int) {
   }
 }
 
+enum class HostPolicy(val raw: Int) {
+  ASK(0),
+  ALLOW_WHILE_RUNNING(1),
+  BLOCKED(2);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): HostPolicy? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 enum class UpdateInstallResult(val raw: Int) {
   STARTED(0),
   PERMISSION_REQUIRED(1),
@@ -592,6 +606,55 @@ data class DeviceAgentStatus (
 }
 
 /** Generated class from Pigeon that represents data sent in messages. */
+data class PairedHost (
+  val pinHex: String,
+  val fingerprint: String,
+  val policy: HostPolicy,
+  val lastApprovedAt: Long
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PairedHost {
+      val pinHex = pigeonVar_list[0] as String
+      val fingerprint = pigeonVar_list[1] as String
+      val policy = pigeonVar_list[2] as HostPolicy
+      val lastApprovedAt = pigeonVar_list[3] as Long
+      return PairedHost(pinHex, fingerprint, policy, lastApprovedAt)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      pinHex,
+      fingerprint,
+      policy,
+      lastApprovedAt,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PairedHost
+    return DiscoveryPigeonUtils.deepEquals(this.pinHex, other.pinHex) && DiscoveryPigeonUtils.deepEquals(this.fingerprint, other.fingerprint) && DiscoveryPigeonUtils.deepEquals(this.policy, other.policy) && DiscoveryPigeonUtils.deepEquals(this.lastApprovedAt, other.lastApprovedAt)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.pinHex)
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.fingerprint)
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.policy)
+    result = 31 * result + DiscoveryPigeonUtils.deepHash(this.lastApprovedAt)
+    return result
+  }
+  override fun toString(): String {
+    return "PairedHost(pinHex=$pinHex, fingerprint=$fingerprint, policy=$policy, lastApprovedAt=$lastApprovedAt)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
 data class NetworkSnapshot (
   val link: LinkType,
   val ipv4: Boolean,
@@ -697,35 +760,45 @@ private open class DiscoveryPigeonCodec : StandardMessageCodec() {
       }
       138.toByte() -> {
         (readValue(buffer) as Long?)?.let {
-          UpdateInstallResult.ofRaw(it.toInt())
+          HostPolicy.ofRaw(it.toInt())
         }
       }
       139.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          DiscoveryReport.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          UpdateInstallResult.ofRaw(it.toInt())
         }
       }
       140.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DemoSnapshot.fromList(it)
+          DiscoveryReport.fromList(it)
         }
       }
       141.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          TimerSnapshot.fromList(it)
+          DemoSnapshot.fromList(it)
         }
       }
       142.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          AdbdStatus.fromList(it)
+          TimerSnapshot.fromList(it)
         }
       }
       143.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DeviceAgentStatus.fromList(it)
+          AdbdStatus.fromList(it)
         }
       }
       144.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          DeviceAgentStatus.fromList(it)
+        }
+      }
+      145.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PairedHost.fromList(it)
+        }
+      }
+      146.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
           NetworkSnapshot.fromList(it)
         }
@@ -771,32 +844,40 @@ private open class DiscoveryPigeonCodec : StandardMessageCodec() {
         stream.write(137)
         writeValue(stream, value.raw.toLong())
       }
-      is UpdateInstallResult -> {
+      is HostPolicy -> {
         stream.write(138)
         writeValue(stream, value.raw.toLong())
       }
-      is DiscoveryReport -> {
+      is UpdateInstallResult -> {
         stream.write(139)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is DemoSnapshot -> {
+      is DiscoveryReport -> {
         stream.write(140)
         writeValue(stream, value.toList())
       }
-      is TimerSnapshot -> {
+      is DemoSnapshot -> {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is AdbdStatus -> {
+      is TimerSnapshot -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is DeviceAgentStatus -> {
+      is AdbdStatus -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is NetworkSnapshot -> {
+      is DeviceAgentStatus -> {
         stream.write(144)
+        writeValue(stream, value.toList())
+      }
+      is PairedHost -> {
+        stream.write(145)
+        writeValue(stream, value.toList())
+      }
+      is NetworkSnapshot -> {
+        stream.write(146)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -937,6 +1018,8 @@ interface DiscoveryApi {
   fun deviceAgentPendingApproval(): String
   fun approveDeviceAgentHost(): Boolean
   fun denyDeviceAgentHost(): Boolean
+  fun pairedHosts(): List<PairedHost>
+  fun setHostPolicy(pinHex: String, policy: HostPolicy): Boolean
   fun networkSnapshot(): NetworkSnapshot
   fun wirelessDebuggingState(): WirelessDebuggingState
   fun openWirelessDebuggingSettings(): Boolean
@@ -1238,6 +1321,39 @@ interface DiscoveryApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.denyDeviceAgentHost())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.pairedHosts$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.pairedHosts())
+            } catch (exception: Throwable) {
+              DiscoveryPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.adbwire.DiscoveryApi.setHostPolicy$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pinHexArg = args[0] as String
+            val policyArg = args[1] as HostPolicy
+            val wrapped: List<Any?> = try {
+              listOf(api.setHostPolicy(pinHexArg, policyArg))
             } catch (exception: Throwable) {
               DiscoveryPigeonUtils.wrapError(exception)
             }

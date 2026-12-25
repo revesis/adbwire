@@ -260,43 +260,309 @@ class HomePanel extends StatelessWidget {
   }
 }
 
-class DevicesPanel extends StatelessWidget {
+String hostPolicyLabel(HostPolicy policy) => switch (policy) {
+  HostPolicy.ask => 'Ask every time',
+  HostPolicy.allowWhileRunning => 'Allowed while device agent runs',
+  HostPolicy.blocked => 'Blocked · requests denied',
+};
+
+String formatApprovedAt(int seconds) {
+  if (seconds <= 0) return 'No session approved yet';
+  final time = DateTime.fromMillisecondsSinceEpoch(
+    seconds * 1000,
+    isUtc: false,
+  );
+  String two(int value) => value.toString().padLeft(2, '0');
+  return 'Last approved ${time.year}-${two(time.month)}-${two(time.day)} ${two(time.hour)}:${two(time.minute)}';
+}
+
+class DevicesPanel extends StatefulWidget {
   const DevicesPanel({super.key, required this.api});
   final DiscoveryApi api;
+
   @override
-  Widget build(BuildContext context) => Center(
-    child: SingleChildScrollView(
-      padding: const EdgeInsets.all(32),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.devices_outlined,
-            size: 60,
-            color: Theme.of(context).colorScheme.primary,
+  State<DevicesPanel> createState() => _DevicesPanelState();
+}
+
+class _DevicesPanelState extends State<DevicesPanel>
+    with WidgetsBindingObserver {
+  List<PairedHost>? hosts;
+  DeviceAgentPhase? agentPhase;
+  bool unavailable = false;
+  bool refreshing = false;
+  bool changing = false;
+  Timer? poll;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    refresh();
+    poll = Timer.periodic(const Duration(seconds: 1), (_) => refresh());
+  }
+
+  @override
+  void dispose() {
+    poll?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) refresh();
+  }
+
+  bool get agentActive => switch (agentPhase) {
+    DeviceAgentPhase.connecting ||
+    DeviceAgentPhase.connected ||
+    DeviceAgentPhase.reconnecting => true,
+    _ => false,
+  };
+
+  Future<void> refresh() async {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      final next = await widget.api.pairedHosts();
+      DeviceAgentStatus? status;
+      try {
+        status = await widget.api.deviceAgentState();
+      } catch (_) {
+        status = null;
+      }
+      if (!mounted) return;
+      setState(() {
+        hosts = next;
+        agentPhase = status?.phase;
+        unavailable = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        unavailable = true;
+        hosts = null;
+      });
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  Future<void> changePolicy(PairedHost host, HostPolicy policy) async {
+    if (changing || policy == host.policy) return;
+    if (policy == HostPolicy.allowWhileRunning && !agentActive) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Start the device agent to allow this host while it runs.',
           ),
-          const SizedBox(height: 20),
-          Text(
-            'No paired hosts',
-            style: Theme.of(context).textTheme.titleLarge,
+        ),
+      );
+      return;
+    }
+    setState(() => changing = true);
+    bool ok = false;
+    try {
+      ok = await widget.api.setHostPolicy(host.pinHex, policy);
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted) return;
+    setState(() => changing = false);
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Host policy was not updated.')),
+      );
+    }
+    await refresh();
+  }
+
+  void showHostIdentity(PairedHost host) {
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Host identity'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('SPKI SHA-256 fingerprint'),
+              const SizedBox(height: 6),
+              SelectableText(
+                host.fingerprint,
+                style: const TextStyle(fontFamily: 'monospace'),
+              ),
+              const SizedBox(height: 16),
+              const Text('Bridge SPKI public key (hex)'),
+              const SizedBox(height: 6),
+              SelectableText(
+                host.pinHex,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
+              const SizedBox(height: 16),
+              Text(hostPolicyLabel(host.policy)),
+              const SizedBox(height: 4),
+              Text(formatApprovedAt(host.lastApprovedAt)),
+            ],
           ),
-          const SizedBox(height: 10),
-          const Text(
-            'Host pairing is not available in this build. Android’s own debugging authorizations are managed separately.',
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 24),
-          OutlinedButton.icon(
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => SessionDemo(api: api)),
-            ),
-            icon: const Icon(Icons.shield_outlined),
-            label: const Text('Practice session approval'),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
           ),
         ],
       ),
+    );
+  }
+
+  Widget practiceButton() => OutlinedButton.icon(
+    onPressed: () => Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => SessionDemo(api: widget.api)),
     ),
+    icon: const Icon(Icons.shield_outlined),
+    label: const Text('Practice session approval'),
   );
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final current = hosts;
+    if (unavailable) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.gpp_maybe_outlined,
+                size: 60,
+                color: theme.colorScheme.error,
+              ),
+              const SizedBox(height: 20),
+              Text('Host trust unavailable', style: theme.textTheme.titleLarge),
+              const SizedBox(height: 10),
+              const Text(
+                'Paired host records could not be read. No host request is auto-approved.',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 24),
+              OutlinedButton.icon(
+                onPressed: refresh,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (current == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (current.isEmpty) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.devices_outlined,
+                size: 60,
+                color: theme.colorScheme.primary,
+              ),
+              const SizedBox(height: 20),
+              Text('No paired hosts', style: theme.textTheme.titleLarge),
+              const SizedBox(height: 10),
+              const Text(
+                'Enroll this device from a host first. The enrolled bridge host and its session policy appear here.',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 24),
+              practiceButton(),
+            ],
+          ),
+        ),
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text('Paired hosts', style: theme.textTheme.titleMedium),
+            ),
+            IconButton(
+              tooltip: 'Refresh paired hosts',
+              icon: const Icon(Icons.refresh),
+              onPressed: refresh,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        for (final host in current) ...[
+          Card(
+            margin: EdgeInsets.zero,
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.computer_outlined),
+                  title: const Text('Paired host'),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 4),
+                      Text(
+                        host.fingerprint,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontFamily: 'monospace'),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(hostPolicyLabel(host.policy)),
+                      Text(formatApprovedAt(host.lastApprovedAt)),
+                      const SizedBox(height: 4),
+                      const Text('Tap to view full fingerprint and host key.'),
+                    ],
+                  ),
+                  onTap: () => showHostIdentity(host),
+                  trailing: PopupMenuButton<HostPolicy>(
+                    tooltip: 'Host actions',
+                    enabled: !changing,
+                    onSelected: (policy) => changePolicy(host, policy),
+                    itemBuilder: (context) => [
+                      CheckedPopupMenuItem(
+                        value: HostPolicy.ask,
+                        checked: host.policy == HostPolicy.ask,
+                        child: const Text('Ask every time'),
+                      ),
+                      CheckedPopupMenuItem(
+                        value: HostPolicy.allowWhileRunning,
+                        checked: host.policy == HostPolicy.allowWhileRunning,
+                        child: const Text('Allow while running'),
+                      ),
+                      CheckedPopupMenuItem(
+                        value: HostPolicy.blocked,
+                        checked: host.policy == HostPolicy.blocked,
+                        child: const Text('Block host'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        const SizedBox(height: 12),
+        Center(child: practiceButton()),
+      ],
+    );
+  }
 }
 
 String formatDownloadSize(int bytes) {

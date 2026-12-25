@@ -397,6 +397,15 @@ class MainActivity : FlutterActivity(), DiscoveryApi {
 
     override fun denyDeviceAgentHost(): Boolean = DeviceAgent.denyHost()
 
+    private val agentConfigFile: File
+        get() = File(filesDir, "device-agent.json")
+
+    override fun pairedHosts(): List<PairedHost> =
+        DeviceAgent.pairedHosts(agentConfigFile) ?: throw FlutterError("hosts-unavailable")
+
+    override fun setHostPolicy(pinHex: String, policy: HostPolicy): Boolean =
+        DeviceAgent.setHostPolicy(agentConfigFile, pinHex, policy)
+
     override suspend fun discover(pairing: Boolean): DiscoveryReport = kotlin.coroutines.suspendCoroutine { continuation ->
         check(active == null && socket == null) { "Discovery is busy" }
         candidate = null

@@ -1,6 +1,7 @@
 package dev.adbwire.adbwire
 
 import java.io.File
+import org.json.JSONArray
 
 internal object DeviceAgent {
     fun enroll(bootstrapFile: File): Boolean =
@@ -28,4 +29,38 @@ internal object DeviceAgent {
     fun approveHost(): Boolean = NativeCore.deviceAgentApproveHost()
 
     fun denyHost(): Boolean = NativeCore.deviceAgentDenyHost()
+
+    fun pairedHosts(configFile: File): List<PairedHost>? {
+        val raw = NativeCore.pairedHosts(configFile.absolutePath) ?: return null
+        return try {
+            val array = JSONArray(raw)
+            val hosts = ArrayList<PairedHost>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.getJSONObject(index)
+                val policy = when (item.getString("policy")) {
+                    "ask" -> HostPolicy.ASK
+                    "allowWhileRunning" -> HostPolicy.ALLOW_WHILE_RUNNING
+                    "blocked" -> HostPolicy.BLOCKED
+                    else -> return null
+                }
+                val pinHex = item.getString("pinHex")
+                val fingerprint = item.getString("fingerprint")
+                if (pinHex.isEmpty() || fingerprint.isEmpty()) return null
+                hosts.add(
+                    PairedHost(
+                        pinHex,
+                        fingerprint,
+                        policy,
+                        item.getLong("lastApprovedAt")
+                    )
+                )
+            }
+            hosts
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun setHostPolicy(configFile: File, pinHex: String, policy: HostPolicy): Boolean =
+        NativeCore.setHostPolicy(configFile.absolutePath, pinHex, policy.raw)
 }

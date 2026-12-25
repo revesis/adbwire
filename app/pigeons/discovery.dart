@@ -87,6 +87,8 @@ enum AdbdState { running, stopped, unknown }
 
 enum DeviceAgentPhase { stopped, connecting, connected, reconnecting, failed }
 
+enum HostPolicy { ask, allowWhileRunning, blocked }
+
 enum UpdateInstallResult {
   started,
   permissionRequired,
@@ -109,6 +111,19 @@ class AdbdStatus {
 class DeviceAgentStatus {
   DeviceAgentStatus({required this.phase});
   DeviceAgentPhase phase;
+}
+
+class PairedHost {
+  PairedHost({
+    required this.pinHex,
+    required this.fingerprint,
+    required this.policy,
+    required this.lastApprovedAt,
+  });
+  String pinHex;
+  String fingerprint;
+  HostPolicy policy;
+  int lastApprovedAt;
 }
 
 class NetworkSnapshot {
@@ -179,6 +194,8 @@ abstract class DiscoveryApi {
   String deviceAgentPendingApproval();
   bool approveDeviceAgentHost();
   bool denyDeviceAgentHost();
+  List<PairedHost> pairedHosts();
+  bool setHostPolicy(String pinHex, HostPolicy policy);
   NetworkSnapshot networkSnapshot();
   WirelessDebuggingState wirelessDebuggingState();
   bool openWirelessDebuggingSettings();

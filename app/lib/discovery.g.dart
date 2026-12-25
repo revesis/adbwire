@@ -156,6 +156,8 @@ enum AdbdState { running, stopped, unknown }
 
 enum DeviceAgentPhase { stopped, connecting, connected, reconnecting, failed }
 
+enum HostPolicy { ask, allowWhileRunning, blocked }
+
 enum UpdateInstallResult {
   started,
   permissionRequired,
@@ -425,6 +427,65 @@ class DeviceAgentStatus {
   }
 }
 
+class PairedHost {
+  PairedHost({
+    required this.pinHex,
+    required this.fingerprint,
+    required this.policy,
+    required this.lastApprovedAt,
+  });
+
+  String pinHex;
+
+  String fingerprint;
+
+  HostPolicy policy;
+
+  int lastApprovedAt;
+
+  List<Object?> _toList() {
+    return <Object?>[pinHex, fingerprint, policy, lastApprovedAt];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PairedHost decode(Object result) {
+    result as List<Object?>;
+    return PairedHost(
+      pinHex: result[0]! as String,
+      fingerprint: result[1]! as String,
+      policy: result[2]! as HostPolicy,
+      lastApprovedAt: result[3]! as int,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PairedHost || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(pinHex, other.pinHex) &&
+        _deepEquals(fingerprint, other.fingerprint) &&
+        _deepEquals(policy, other.policy) &&
+        _deepEquals(lastApprovedAt, other.lastApprovedAt);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PairedHost(pinHex: $pinHex, fingerprint: $fingerprint, policy: $policy, lastApprovedAt: $lastApprovedAt)';
+  }
+}
+
 class NetworkSnapshot {
   NetworkSnapshot({
     required this.link,
@@ -528,26 +589,32 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is DeviceAgentPhase) {
       buffer.putUint8(137);
       writeValue(buffer, value.index);
-    } else if (value is UpdateInstallResult) {
+    } else if (value is HostPolicy) {
       buffer.putUint8(138);
       writeValue(buffer, value.index);
-    } else if (value is DiscoveryReport) {
+    } else if (value is UpdateInstallResult) {
       buffer.putUint8(139);
-      writeValue(buffer, value.encode());
-    } else if (value is DemoSnapshot) {
+      writeValue(buffer, value.index);
+    } else if (value is DiscoveryReport) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is TimerSnapshot) {
+    } else if (value is DemoSnapshot) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is AdbdStatus) {
+    } else if (value is TimerSnapshot) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is DeviceAgentStatus) {
+    } else if (value is AdbdStatus) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is NetworkSnapshot) {
+    } else if (value is DeviceAgentStatus) {
       buffer.putUint8(144);
+      writeValue(buffer, value.encode());
+    } else if (value is PairedHost) {
+      buffer.putUint8(145);
+      writeValue(buffer, value.encode());
+    } else if (value is NetworkSnapshot) {
+      buffer.putUint8(146);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -586,18 +653,23 @@ class _PigeonCodec extends StandardMessageCodec {
         return value == null ? null : DeviceAgentPhase.values[value];
       case 138:
         final value = readValue(buffer) as int?;
-        return value == null ? null : UpdateInstallResult.values[value];
+        return value == null ? null : HostPolicy.values[value];
       case 139:
-        return DiscoveryReport.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : UpdateInstallResult.values[value];
       case 140:
-        return DemoSnapshot.decode(readValue(buffer)!);
+        return DiscoveryReport.decode(readValue(buffer)!);
       case 141:
-        return TimerSnapshot.decode(readValue(buffer)!);
+        return DemoSnapshot.decode(readValue(buffer)!);
       case 142:
-        return AdbdStatus.decode(readValue(buffer)!);
+        return TimerSnapshot.decode(readValue(buffer)!);
       case 143:
-        return DeviceAgentStatus.decode(readValue(buffer)!);
+        return AdbdStatus.decode(readValue(buffer)!);
       case 144:
+        return DeviceAgentStatus.decode(readValue(buffer)!);
+      case 145:
+        return PairedHost.decode(readValue(buffer)!);
+      case 146:
         return NetworkSnapshot.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -1105,6 +1177,44 @@ class DiscoveryApi {
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as bool;
+  }
+
+  Future<List<PairedHost>> pairedHosts() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.pairedHosts$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return (pigeonVar_replyValue! as List<Object?>).cast<PairedHost>();
+  }
+
+  Future<bool> setHostPolicy(String pinHex, HostPolicy policy) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.adbwire.DiscoveryApi.setHostPolicy$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[pinHex, policy],
+    );
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
     final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
       pigeonVar_replyList,

@@ -99,6 +99,12 @@ fn describe(der: &[u8]) -> Result<PublicIdentity, Error> {
     Ok(public_identity(pair.public_key().as_ref()))
 }
 
+/// SHA-256 fingerprint of a complete DER SubjectPublicKeyInfo. Unlike the raw
+/// Ed25519 node fingerprint this hashes the SPKI wrapper received on routes.
+pub fn spki_fingerprint(spki: &[u8]) -> String {
+    format!("sha256:{}", hex(digest(&SHA256, spki).as_ref()))
+}
+
 fn public_identity(raw_ed25519: &[u8]) -> PublicIdentity {
     let hash = hex(digest(&SHA256, raw_ed25519).as_ref());
     PublicIdentity {

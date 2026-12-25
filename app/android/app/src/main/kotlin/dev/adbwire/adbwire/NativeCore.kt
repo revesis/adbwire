@@ -16,6 +16,8 @@ internal object NativeCore {
     external fun deviceAgentPendingApproval(): String
     external fun deviceAgentApproveHost(): Boolean
     external fun deviceAgentDenyHost(): Boolean
+    external fun pairedHosts(configPath: String): String?
+    external fun setHostPolicy(configPath: String, pinHex: String, policy: Int): Boolean
     external fun startTimer(): Boolean
     external fun timerTicks(): Long
     external fun stopTimer()
