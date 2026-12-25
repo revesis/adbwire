@@ -6,11 +6,10 @@ use rcgen::{
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use std::{
     fs,
+    io::{BufRead, BufReader},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 use tempfile::tempdir;
 
@@ -21,6 +20,17 @@ impl Drop for Process {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+fn wait_until_ready(child: &mut Process, port: u16) {
+    // Wait for the bridge's own event. A connection to a freed ephemeral port can
+    // succeed before the bridge has stored the device. EOF means that it exited.
+    let mut ready = String::new();
+    BufReader::new(child.0.stderr.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert!(ready.contains("bridge_ready"), "bridge exited early");
+    TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
 }
 
 #[test]
@@ -85,23 +95,12 @@ fn bridge_command_binds_persistent_loopback_port_with_development_certificates()
             .args(["--device-id", &device_id, "--device-pin", &pin])
             .args(["--device-server-name", "relay.test", "--alias", "phone"])
             .args(["--port", &port.to_string()])
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(child.0.try_wait().unwrap().is_none(), "bridge exited early");
-        if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "bridge did not bind loopback port"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_until_ready(&mut child, port);
     assert!(child.0.try_wait().unwrap().is_none());
     assert_eq!(
         fs::metadata(data_dir.join("bridge.db"))
@@ -247,22 +246,11 @@ fn bridge_profile_loads_relative_paths() {
         Command::new(env!("CARGO_BIN_EXE_adbwire"))
             .args(["bridge", "--profile"])
             .arg(&profile)
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(child.0.try_wait().unwrap().is_none(), "bridge exited early");
-        if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "profile bridge did not bind loopback port"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_until_ready(&mut child, port);
     drop(child);
 
     let devices = Command::new(env!("CARGO_BIN_EXE_adbwire"))
