@@ -474,3 +474,83 @@ async fn control_without_heartbeat_closes_after_timeout() {
     serve_task.abort();
     let _ = serve_task.await;
 }
+
+#[tokio::test]
+async fn silent_device_closes_route_but_heartbeat_or_traffic_keeps_it() {
+    let fixture = Fixture::new();
+    let limit = Duration::from_millis(400);
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fixture.relay_endpoint(),
+        fixture.registry.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_heartbeat_timeout(limit);
+    let address = relay.local_addr().unwrap();
+    let serve_task = tokio::spawn(relay.serve());
+
+    let device_outer = outer_endpoint(&fixture, &fixture.device_member);
+    let bridge_outer = outer_endpoint(&fixture, &fixture.bridge_member);
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut control = device_outer.connect_async(stream).await.unwrap();
+    WireRequest::Control(fixture.device_id)
+        .write_to_async(&mut control)
+        .await
+        .unwrap();
+    control.flush().await.unwrap();
+    let mut ack = [0u8; 10];
+    control.read_exact(&mut ack).await.unwrap();
+
+    let stream_id = StreamId::new(79).unwrap();
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut bridge = bridge_outer.connect_async(stream).await.unwrap();
+    RouteRequest::bridge(fixture.device_id, stream_id)
+        .write_to_async(&mut bridge)
+        .await
+        .unwrap();
+    bridge.flush().await.unwrap();
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut device = device_outer.connect_async(stream).await.unwrap();
+    RouteRequest::device(fixture.device_id, stream_id)
+        .write_to_async(&mut device)
+        .await
+        .unwrap();
+    device.flush().await.unwrap();
+
+    // An idle route outlives the limit while heartbeats arrive.
+    let mut byte = [0u8; 1];
+    for _ in 0..10 {
+        control.write_all(&[CONTROL_HEARTBEAT]).await.unwrap();
+        control.flush().await.unwrap();
+        assert!(
+            timeout(limit / 5, bridge.read(&mut byte)).await.is_err(),
+            "idle route closed while heartbeats were flowing"
+        );
+    }
+
+    // Device traffic alone also keeps it open, without any heartbeat.
+    for _ in 0..10 {
+        device.write_all(&[7]).await.unwrap();
+        device.flush().await.unwrap();
+        timeout(Duration::from_secs(2), bridge.read_exact(&mut byte))
+            .await
+            .unwrap()
+            .expect("active route closed without heartbeats");
+        assert_eq!(byte, [7]);
+        tokio::time::sleep(limit / 5).await;
+    }
+
+    // Both device sockets stay open but silent, as behind a proxy. Bytes
+    // from the bridge must not count as evidence that the device is alive.
+    bridge.write_all(&[1]).await.unwrap();
+    bridge.flush().await.unwrap();
+    let closed = timeout(Duration::from_secs(2), bridge.read(&mut byte))
+        .await
+        .expect("route to a silent device stayed open");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    drop((control, device));
+    serve_task.abort();
+    let _ = serve_task.await;
+}

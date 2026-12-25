@@ -9,7 +9,7 @@ publish = false
 adbwire-route = { path = "../route" }
 adbwire-transport = { path = "../transport" }
 rusqlite = { version = "0.42", features = ["bundled"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["net", "process"] }
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 

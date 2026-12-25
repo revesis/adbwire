@@ -12,7 +12,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -42,7 +42,7 @@ pub enum Error {
 struct PendingLeg {
     kind: PeerKind,
     peer_spki: Vec<u8>,
-    created: std::time::Instant,
+    created: Instant,
     reader: ReadHalf<AsyncChannel<TcpStream>>,
     writer: WriteHalf<AsyncChannel<TcpStream>>,
 }
@@ -50,6 +50,8 @@ struct PendingLeg {
 struct ActiveRoute {
     bridge_pin: Vec<u8>,
     device_pin: Vec<u8>,
+    /// Last time bytes arrived on the device leg of this route.
+    device_active: Arc<StdMutex<Instant>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -65,6 +67,35 @@ struct State {
     active: HashMap<RouteKey, ActiveRoute>,
     controls: HashMap<DeviceId, ControlEntry>,
     next_control: u64,
+    /// Last control registration or heartbeat, kept across reconnects.
+    device_seen: HashMap<DeviceId, Instant>,
+}
+
+impl State {
+    /// Close routes whose device has been silent on both the control channel
+    /// and the route itself. A proxy in front of the relay can keep a vanished
+    /// device's TCP connection open, so socket state alone is not evidence.
+    fn close_silent_routes(&mut self, limit: Duration) {
+        let Self {
+            active,
+            device_seen,
+            ..
+        } = self;
+        active.retain(|(device, _), route| {
+            let route_alive = route
+                .device_active
+                .lock()
+                .is_ok_and(|active| active.elapsed() <= limit);
+            let alive = route_alive
+                || device_seen
+                    .get(device)
+                    .is_some_and(|seen| seen.elapsed() <= limit);
+            if !alive {
+                let _ = route.shutdown.send(true);
+            }
+            alive
+        });
+    }
 }
 
 pub struct Relay {
@@ -166,8 +197,9 @@ impl Relay {
                 _ = ticker.tick() => {
                     {
                         let mut state = state.lock().map_err(|_| Error::State)?;
-                        let cutoff = std::time::Instant::now() - Duration::from_secs(60);
+                        let cutoff = Instant::now() - Duration::from_secs(60);
                         state.pending.retain(|_, leg| leg.created > cutoff);
+                        state.close_silent_routes(heartbeat_timeout);
                     }
                     let (revision, membership) = {
                         let registry = registry.lock().map_err(|_| Error::State)?;
@@ -240,6 +272,7 @@ async fn handle_leg(
                 }
                 state.next_control = state.next_control.wrapping_add(1).max(1);
                 let id = state.next_control;
+                state.device_seen.insert(device, Instant::now());
                 state.controls.insert(
                     device,
                     ControlEntry {
@@ -263,13 +296,13 @@ async fn handle_leg(
             let state = Arc::clone(&state);
             tokio::spawn(async move {
                 let _guard = ControlGuard {
-                    state,
+                    state: Arc::clone(&state),
                     device,
                     id: control_id,
                 };
                 let mut channel = channel;
                 let mut heartbeat = [0u8; 1];
-                let mut last_heartbeat = std::time::Instant::now();
+                let mut last_heartbeat = Instant::now();
                 let poll = (heartbeat_timeout / 4)
                     .max(Duration::from_millis(10))
                     .min(Duration::from_secs(5));
@@ -299,7 +332,11 @@ async fn handle_leg(
                         result = channel.read(&mut heartbeat) => match result {
                             Ok(0) | Err(_) => break,
                             Ok(_) if heartbeat[0] == CONTROL_HEARTBEAT => {
-                                last_heartbeat = std::time::Instant::now();
+                                last_heartbeat = Instant::now();
+                                let Ok(mut state) = state.lock() else {
+                                    break;
+                                };
+                                state.device_seen.insert(device, last_heartbeat);
                             }
                             Ok(_) => break,
                         },
@@ -362,7 +399,7 @@ async fn handle_leg(
                 PendingLeg {
                     kind: request.kind,
                     peer_spki,
-                    created: std::time::Instant::now(),
+                    created: Instant::now(),
                     reader,
                     writer,
                 },
@@ -392,6 +429,7 @@ async fn handle_leg(
             _ => return Err(RouteError::Role.into()),
         };
     let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let device_active = Arc::new(StdMutex::new(Instant::now()));
     {
         let mut state = state.lock().map_err(|_| Error::State)?;
         state.active.insert(
@@ -399,6 +437,7 @@ async fn handle_leg(
             ActiveRoute {
                 bridge_pin,
                 device_pin,
+                device_active: Arc::clone(&device_active),
                 shutdown,
             },
         );
@@ -411,8 +450,8 @@ async fn handle_leg(
         };
         let forward = async {
             tokio::join!(
-                copy(bridge_reader, device_writer),
-                copy(device_reader, bridge_writer),
+                copy(bridge_reader, device_writer, None),
+                copy(device_reader, bridge_writer, Some(&device_active)),
             );
         };
         tokio::select! {
@@ -458,12 +497,19 @@ impl Drop for ControlGuard {
     }
 }
 
-async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut reader: R, mut writer: W) {
+async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    mut writer: W,
+    activity: Option<&StdMutex<Instant>>,
+) {
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) => break,
             Ok(read) => {
+                if let Some(Ok(mut active)) = activity.map(StdMutex::lock) {
+                    *active = Instant::now();
+                }
                 if writer.write_all(&buffer[..read]).await.is_err() {
                     break;
                 }

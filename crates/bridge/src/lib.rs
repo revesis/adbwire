@@ -4,7 +4,7 @@ pub use adbwire_route::DeviceId as BridgeDeviceId;
 use adbwire_route::{DeviceId, RouteRequest, StreamId, WireRequest};
 use adbwire_transport::Endpoint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use rustix::process::geteuid;
+use rustix::{io::Errno, net::sockopt, process::geteuid};
 use std::{
     fs::{self, DirBuilder, Permissions},
     io,
@@ -500,6 +500,16 @@ pub async fn resolve_device_pin(
         .map_err(|_| Error::Timeout)?
 }
 
+/// Notice a dead path to the relay on an otherwise idle stream, so that the
+/// local ADB socket is closed instead of staying `device` indefinitely.
+fn detect_dead_relay(stream: &TcpStream) -> Result<(), Errno> {
+    sockopt::set_tcp_keepidle(stream, Duration::from_secs(30))?;
+    sockopt::set_tcp_keepintvl(stream, Duration::from_secs(10))?;
+    sockopt::set_tcp_keepcnt(stream, 3)?;
+    sockopt::set_tcp_user_timeout(stream, 60_000)?;
+    sockopt::set_socket_keepalive(stream, true)
+}
+
 async fn forward(
     mut local: TcpStream,
     relay_addr: SocketAddr,
@@ -511,6 +521,7 @@ async fn forward(
 ) -> Result<(), Error> {
     let mut inner = timeout(handshake_timeout, async {
         let stream = TcpStream::connect(relay_addr).await?;
+        detect_dead_relay(&stream).map_err(io::Error::from)?;
         let mut outer = relay_endpoint.connect_async(stream).await?;
         RouteRequest::bridge(device_id, stream_id)
             .write_to_async(&mut outer)
@@ -524,4 +535,24 @@ async fn forward(
     let _ = tokio::io::copy_bidirectional(&mut local, &mut inner).await?;
     let _ = inner.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_socket_detects_a_dead_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        detect_dead_relay(&stream).unwrap();
+        assert!(sockopt::socket_keepalive(&stream).unwrap());
+        assert_eq!(
+            sockopt::tcp_keepidle(&stream).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(sockopt::tcp_user_timeout(&stream).unwrap(), 60_000);
+    }
 }
