@@ -1,6 +1,6 @@
 # Architecture decision record: initial scope
 
-Accepted decisions describe the target, not shipped features. D003 is superseded.
+Accepted decisions describe the target, not shipped features. D003, D024 and the Pigeon part of D025 are superseded.
 
 | ID | Decision | Reason |
 | --- | --- | --- |
@@ -27,8 +27,8 @@ Accepted decisions describe the target, not shipped features. D003 is superseded
 | D021 | Exclusive by default | Reduce conflicting actions. |
 | D022 | CLI over local Unix socket | No public management listener. |
 | D023 | Minimal home and detailed diagnostics | Keep session controls visible. |
-| D024 | Flutter/Dart UI and Rust core | Separate presentation and transport. |
-| D025 | Kotlin service, JNI and Pigeon | Keep the runtime independent of UI lifetime. |
+| D024 | Flutter/Dart UI and Rust core (UI superseded by D037) | Separate presentation and transport. |
+| D025 | Kotlin service, JNI and Pigeon (Pigeon superseded by D037) | Keep the runtime independent of UI lifetime. |
 | D026 | Android 11 minimum | Native wireless debugging baseline. |
 | D027 | MIT OR Apache-2.0 | Dual licensing. |
 | D028 | Risk-driven delivery | Validate phone constraints before relay investment. |
@@ -40,3 +40,4 @@ Accepted decisions describe the target, not shipped features. D003 is superseded
 | D034 | Screen-off resilient device agent | Keep the user-started foreground device agent online across screen sleep and transient network loss with capped exponential backoff and jitter, a partial wake lock and a Wi-Fi lock, release all resources on Stop, report explicit connecting/connected/reconnecting/stopped/failed control states to Settings and the notification, and fail closed on non-recoverable authentication or authorization errors. | A dropped control socket with no reconnect left the phone offline until the user manually restarted the agent, while the UI could show Running from a cached boolean. |
 | D035 | Device control heartbeat | Send a one-byte device-to-relay control heartbeat every 30 seconds; the relay accepts valid heartbeat bytes, closes a control connection after 90 seconds without a heartbeat from registration, and still closes on invalid bytes. Keep long proxy timeouts as deployment safety while heartbeats keep NAT and proxy state alive. | Idle control connections were silently cut by proxy timeouts, leaving the phone locally Connected while the relay had already dropped its control entry. |
 | D036 | Android paired-host trust policy | Treat the enrolled bridge SPKI in `device-agent.json` as the phone's paired host; expose it on Devices with its SPKI SHA-256 fingerprint, full key and persistent policy. Deny any non-matching relay-forwarded pin without prompting. Keep Ask every time as the default, scope Allow while running to the current runtime and clear it on stop/failure, make Block persist and cancel pending requests, store records atomically in private mode 0600 JSON and fail closed on corrupt or unsafe storage. | The Devices tab was a placeholder and repeated host approvals had no visible paired record, local policy or revocation control. |
+| D037 | Java and Android Views UI | Supersedes the Flutter UI of D024 and the Pigeon channels of D025. The app only targets Android, so a cross-platform toolkit added a second runtime and a generated bridge without a benefit. State and decisions live in `AppModel`, which reaches the platform only through the `Backend` interface so host tests can replace it. The Kotlin service and network code stays and may move to Java later. The package name, signing key, private files and JNI contract are unchanged, so existing enrollments survive an update. QR scanning uses ZXing. |

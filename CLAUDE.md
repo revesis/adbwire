@@ -11,8 +11,8 @@ The binding working agreements (ADB compatibility, language ownership, fail-clos
 Run from the repository root. Pass `--locked` to Cargo, as CI does.
 
 ```sh
-scripts/check-all.sh        # everything host-side: env check, Rust fmt/clippy/tests, Flutter checks, ARM64 JNI build
-scripts/check-app.sh        # Flutter only: pub get, regenerate Pigeon, format check, analyze, test
+scripts/check-all.sh        # everything host-side: env check, Rust fmt/clippy/tests, app checks, ARM64 JNI build
+scripts/check-app.sh        # Android app host tests (Robolectric) and lint; no native build
 scripts/build-jni.sh        # libadbwire.so for ARM64; also checks 16 KiB ELF alignment
 scripts/build-debug.sh      # JNI + debug APK + verification; does not install it
 
@@ -22,13 +22,13 @@ cargo test --locked -p adbwire-route --test router invalid_requests   # one inte
 cargo test --locked -p adbwire-android --lib scope_must_match         # one unit test
 ```
 
-Flutter, the JDK and the Android SDK are not necessarily on `PATH`. Source `scripts/env.sh` before calling them directly (it also isolates Flutter settings in the ignored `.tools/`):
+The JDK and the Android SDK are not necessarily on `PATH`. Source `scripts/env.sh` before calling Gradle directly. It also points at the debug signing key in the ignored `.tools/config/.android`; a build with another key cannot update installed apps.
 
 ```sh
-source scripts/env.sh && cd app && flutter test test/updates_test.dart --plain-name 'part of the test name'
+source scripts/env.sh && cd app/android && ./gradlew :app:testDebugUnitTest --tests '*AppModelTest.discovery*'
 ```
 
-Container deployment: `deploy/prepare.sh` (static musl binary), then `deploy/smoke.sh podman|docker`. CI (`.github/workflows/rust.yml`) covers Rust and the container smoke test only, so Flutter, Kotlin and JNI changes must be checked locally. There are no Kotlin unit tests; `scripts/build-debug.sh` is the compile check.
+Container deployment: `deploy/prepare.sh` (static musl binary), then `deploy/smoke.sh podman|docker`. CI (`.github/workflows/rust.yml`) covers Rust and the container smoke test only, so app and JNI changes must be checked locally. `AndroidBackend` and the Kotlin service code have no unit tests; tests replace them with `FakeBackend`.
 
 ## Architecture
 
@@ -67,9 +67,9 @@ Changes to the wire header, control notification or heartbeat affect `route`, `r
 
 - **Rust (`crates/android`)** is the JNI library. It wraps the platform-independent `DeviceRuntime` from `crates/device`, and owns enrollment, approval state and the paired-host trust store (`hosts.rs`). Rust cannot open arbitrary targets: it calls back into Kotlin for connected socket fds, for both the local adbd and relay legs.
 - **Kotlin** owns the foreground service, NSD discovery, local endpoint revalidation and network selection. `DeviceNetworks`/`LocalDebuggingConnector` keep local ADB on Wi-Fi while relay traffic may use cellular, without changing the process default network.
-- **Dart (`app/lib`)** is UI only and must not see ADB bytes. The agent outlives the Flutter engine, so the UI reads state snapshots instead of owning state.
+- **Java** is the UI. `AppModel` holds all state and decisions, `ScreenRenderer` only renders, `MainActivity` wires input and dialogs. The agent outlives the activity, so `AppModel` polls snapshots instead of owning agent state. The UI must not see ADB bytes.
 
-Adding a call across the stack means editing `app/pigeons/discovery.dart`, regenerating with `scripts/check-app.sh` (never hand-edit the committed `Discovery.g.kt` and `discovery.g.dart`), implementing it in `MainActivity.kt`, and for native calls adding an `external fun` in `NativeCore.kt` with a matching `Java_dev_adbwire_adbwire_NativeCore_*` export.
+Adding a platform call means extending `Backend`, `AndroidBackend` and the test `FakeBackend`, and for native calls adding an `external fun` in `NativeCore.kt` with a matching `Java_dev_adbwire_adbwire_NativeCore_*` export. Enum ordinals in `Models.java` are JNI values.
 
 `crates/protocol` (session gate) is used only by the in-app offline approval rehearsal (`demo.rs`). It does not enforce live sessions; live approval is in `crates/android/src/device.rs`.
 
@@ -91,6 +91,6 @@ Adding a call across the stack means editing `app/pigeons/discovery.dart`, regen
 
 ## Releases
 
-Bump `version: X.Y.Z+BUILD` in `app/pubspec.yaml`; both the version and the build number must increase for the in-app updater. The updater also relies on the tag format, exact APK asset names and a matching `SHA256SUMS` entry described in `docs/development.md`.
+Increase both `versionCode` and `versionName` in `app/android/app/build.gradle.kts`; the in-app updater needs both. The updater also relies on the tag format, exact APK asset names and a matching `SHA256SUMS` entry described in `docs/development.md`.
 
 A release is a GitHub prerelease `vX.Y.Z-dev` on `main` with `adbwire-android-arm64-debug.apk`, `adbwire-linux-x86_64`, `adbwire-linux-aarch64` (static musl) and `SHA256SUMS`. Pass the branch name to `gh release create --target`; a commit SHA has been rejected with HTTP 422. `deploy/prepare.sh` and `deploy/zig-cc` build for the native architecture only, so the other Linux binary needs a separate cross-compiler wrapper. Publishing, like pushing, needs the user's request.

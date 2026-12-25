@@ -1,5 +1,7 @@
 # Android feasibility gate
 
+> **UI change (D037):** The physical-device results below up to version 0.0.8 were recorded with the earlier Flutter UI. The Java UI that replaced it has host evidence only (Robolectric tests, lint and an ARM64 build) and still needs verification on a phone. References to Flutter, Dart and Pigeon describe the builds under test at that time. The Kotlin service, network code and Rust core were kept.
+
 Use a debug build running as an ordinary app on an owned test phone. Keep existing wireless debugging and network settings intact. Do not treat shell access as app access.
 
 1. Run discovery for each native service type separately. Record discovery, resolution and local-address match independently. Reject other devices, ambiguous candidates and stale interfaces.
