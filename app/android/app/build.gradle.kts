@@ -24,8 +24,8 @@ android {
         minSdk = 30
         targetSdk = 36
         // Both must increase for the in-app updater to accept a release.
-        versionCode = 8
-        versionName = "0.0.8"
+        versionCode = 9
+        versionName = "0.0.9"
         ndk { abiFilters += "arm64-v8a" }
     }
 
