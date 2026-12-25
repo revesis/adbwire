@@ -10,6 +10,7 @@ import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.util.Log
+import dev.adbwire.adbwire.Models.*
 import java.io.File
 
 /** Foreground owner of DeviceRuntime. Starts only with a private config file. */

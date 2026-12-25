@@ -1,0 +1,13 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <com.google.android.material.appbar.MaterialToolbar android:id="@+id/toolbar" android:layout_width="match_parent" android:layout_height="wrap_content" app:navigationContentDescription="@string/back" />
+    <FrameLayout android:id="@+id/screens" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+        <include android:id="@+id/home" layout="@layout/screen_home" />
+        <include android:id="@+id/devices" layout="@layout/screen_devices" />
+        <include android:id="@+id/settings" layout="@layout/screen_settings" />
+        <include android:id="@+id/diagnostics" layout="@layout/screen_diagnostics" />
+        <include android:id="@+id/practice" layout="@layout/screen_practice" />
+    </FrameLayout>
+    <com.google.android.material.bottomnavigation.BottomNavigationView android:id="@+id/navigation" android:layout_width="match_parent" android:layout_height="wrap_content" app:menu="@menu/navigation" />
+</LinearLayout>

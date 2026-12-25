@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp" android:height="32dp"
+    android:viewportWidth="49.5" android:viewportHeight="36">
+    <path android:fillColor="@color/wire_background" android:pathData="M12,0H24A12,12 0,0 1,36 12V24A12,12 0,0 1,24 36H12A12,12 0,0 1,0 24V12A12,12 0,0 1,12 0z" />
+    <path android:pathData="M6,12L12,25L18,14L24,25L30,12"
+        android:strokeWidth="2.6" android:strokeLineJoin="round" android:strokeColor="#FFFFFF" />
+    <path android:fillColor="#7EF5C9" android:pathData="M3,12a3,3 0,1 0,6 0a3,3 0,1 0,-6 0 M27,12a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+</vector>

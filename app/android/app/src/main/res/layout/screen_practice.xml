@@ -1,0 +1,18 @@
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:clipToPadding="false" android:paddingBottom="24dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingHorizontal="16dp">
+<TextView style="@style/Body" android:text="@string/demo_notice" android:layout_marginBottom="16dp" />
+<com.google.android.material.card.MaterialCardView style="@style/Card" android:layout_width="match_parent" android:layout_height="wrap_content"><LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="16dp">
+<TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/demo_host" android:textAppearance="?attr/textAppearanceTitleMedium" />
+<TextView style="@style/Body" android:text="@string/demo_policy" />
+<TextView style="@style/Mono" android:layout_marginTop="12dp" android:text="@string/demo_fingerprint" /></LinearLayout>
+</LinearLayout></com.google.android.material.card.MaterialCardView>
+<TextView android:id="@+id/demoTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginVertical="16dp" android:accessibilityLiveRegion="polite" android:textAppearance="?attr/textAppearanceTitleLarge" />
+<TextView android:id="@+id/demoWarning" style="@style/Body" android:text="@string/demo_warning" />
+<com.google.android.material.button.MaterialButton android:id="@+id/demoPrimary" style="@style/Widget.Material3.Button" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp"  />
+<com.google.android.material.button.MaterialButton android:id="@+id/demoDeny" style="@style/Widget.Material3.Button.OutlinedButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="@string/deny" />
+<com.google.android.material.button.MaterialButton android:id="@+id/demoRevoke" style="@style/Widget.Material3.Button.TextButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="@string/demo_revoke" />
+<TextView style="@style/Body" android:layout_marginTop="16dp" android:text="@string/demo_footer" />
+</LinearLayout></androidx.core.widget.NestedScrollView>

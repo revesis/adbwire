@@ -1,0 +1,14 @@
+<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    style="@style/Card" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:visibility="gone"
+    app:cardBackgroundColor="?attr/colorErrorContainer">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="16dp">
+        <TextView android:id="@+id/promptTitle" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:textAppearance="?attr/textAppearanceTitleMedium" android:textColor="?attr/colorOnErrorContainer" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="@string/wireless_help"
+            android:textAppearance="?attr/textAppearanceBodyMedium" android:textColor="?attr/colorOnErrorContainer" />
+        <com.google.android.material.button.MaterialButton android:id="@+id/openWireless"
+            android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp"
+            android:text="@string/open_wireless" app:backgroundTint="?attr/colorError" android:textColor="?attr/colorOnError" />
+    </LinearLayout>
+</com.google.android.material.card.MaterialCardView>

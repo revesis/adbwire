@@ -1,5 +1,6 @@
 package dev.adbwire.adbwire
 
+import dev.adbwire.adbwire.Models.*
 import java.io.File
 import org.json.JSONArray
 
@@ -62,5 +63,5 @@ internal object DeviceAgent {
     }
 
     fun setHostPolicy(configFile: File, pinHex: String, policy: HostPolicy): Boolean =
-        NativeCore.setHostPolicy(configFile.absolutePath, pinHex, policy.raw)
+        NativeCore.setHostPolicy(configFile.absolutePath, pinHex, policy.ordinal)
 }

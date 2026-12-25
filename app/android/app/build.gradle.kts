@@ -1,7 +1,5 @@
 plugins {
     id("com.android.application")
-    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
-    id("dev.flutter.flutter-gradle-plugin")
 }
 
 val buildRustJni by tasks.registering(Exec::class) {
@@ -9,41 +7,45 @@ val buildRustJni by tasks.registering(Exec::class) {
     commandLine("bash", "scripts/build-jni.sh")
 }
 
-tasks.named("preBuild") { dependsOn(buildRustJni) }
+// Only packaging needs the native library. Host tests and lint do not.
+tasks.matching { it.name.matches(Regex("merge\\w+JniLibFolders")) }.configureEach {
+    dependsOn(buildRustJni)
+}
 
 android {
-    sourceSets.getByName("main").jniLibs.srcDir(rootProject.file("../build/adbwire-jni"))
     namespace = "dev.adbwire.adbwire"
-    compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    compileSdk = 36
+    ndkVersion = "28.2.13676358"
+
+    sourceSets.getByName("main").jniLibs.directories.add("../../build/adbwire-jni")
+
+    defaultConfig {
+        applicationId = "dev.adbwire.adbwire"
+        minSdk = 30
+        targetSdk = 36
+        // Both must increase for the in-app updater to accept a release.
+        versionCode = 8
+        versionName = "0.0.8"
+        ndk { abiFilters += "arm64-v8a" }
+    }
+
+    buildFeatures { viewBinding = true }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "dev.adbwire.adbwire"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = 30
-        ndk { abiFilters += "arm64-v8a" }
-        targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
-        versionCode = flutter.versionCode
-        versionName = flutter.versionName
-    }
-
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
+            // Development signing only. Production signing is not set up.
             signingConfig = signingConfigs.getByName("debug")
         }
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { it.maxParallelForks = 2 }
     }
 }
 
@@ -54,9 +56,10 @@ kotlin {
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-}
+    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("com.google.android.material:material:1.13.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
-flutter {
-    source = "../.."
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
 }

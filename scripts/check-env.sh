@@ -2,7 +2,7 @@
 set -eu
 source "$(dirname "$0")/env.sh"
 missing=0
-for tool in java javac rustc cargo adb flutter dart sdkmanager; do
+for tool in java javac rustc cargo adb sdkmanager; do
     if ! command -v "$tool"; then
         echo "Missing tool: $tool" >&2
         missing=1

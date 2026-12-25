@@ -3,6 +3,7 @@ package dev.adbwire.adbwire
 import android.net.ConnectivityManager
 import android.os.SystemClock
 import android.util.Log
+import dev.adbwire.adbwire.Models.*
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Inet6Address

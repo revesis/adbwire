@@ -1,0 +1,10 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="wrap_content">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="24dp">
+        <TextView style="@style/Body" android:text="@string/fingerprint_label" />
+        <TextView android:id="@+id/fingerprint" style="@style/Mono" android:layout_marginBottom="16dp" />
+        <TextView style="@style/Body" android:text="@string/spki_label" />
+        <TextView android:id="@+id/pin" style="@style/Mono" android:layout_marginBottom="16dp" />
+        <TextView android:id="@+id/policy" style="@style/Body" />
+    </LinearLayout>
+</ScrollView>

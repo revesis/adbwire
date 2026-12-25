@@ -6,11 +6,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import dev.adbwire.adbwire.Models.*
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 
-/** Foreground-only observer. Addresses stay local and are never logged or sent to Dart. */
+/** Foreground-only observer. Addresses stay local and are never logged. */
 internal class NetworkMonitor(
     private val manager: ConnectivityManager,
     private val publish: (NetworkSnapshot?) -> Unit
@@ -77,7 +78,7 @@ internal class NetworkMonitor(
     }
 
     fun snapshot(): NetworkSnapshot {
-        if (!watching) throw FlutterError("network-unavailable")
+        if (!watching) throw PlatformException("network-unavailable")
         val network = manager.activeNetwork
         val caps = network?.let { manager.getNetworkCapabilities(it) }
         val link = when {

@@ -1,0 +1,20 @@
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:clipToPadding="false" android:paddingBottom="24dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingHorizontal="16dp">
+<TextView style="@style/Section" android:text="@string/wireless_debugging" />
+<TextView style="@style/Body" android:text="@string/discovery_help" />
+<TextView android:id="@+id/result" style="@style/Body" android:layout_marginTop="16dp" android:textColor="?attr/colorOnSurface" android:accessibilityLiveRegion="polite" />
+<com.google.android.material.button.MaterialButton android:id="@+id/checkDebugging" style="@style/Widget.Material3.Button" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="@string/check_debugging" />
+<com.google.android.material.button.MaterialButton android:id="@+id/checkPairing" style="@style/Widget.Material3.Button.OutlinedButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="@string/check_pairing" />
+<include android:id="@+id/prompt" layout="@layout/wireless_prompt" />
+<Space android:layout_width="match_parent" android:layout_height="16dp" />
+<com.google.android.material.card.MaterialCardView style="@style/Card" android:layout_width="match_parent" android:layout_height="wrap_content"><LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<include android:id="@+id/networkRow" layout="@layout/row" />
+<include android:id="@+id/tcpRow" layout="@layout/row" />
+</LinearLayout></com.google.android.material.card.MaterialCardView>
+<TextView style="@style/Section" android:text="@string/test_tools" />
+<com.google.android.material.card.MaterialCardView style="@style/Card" android:layout_width="match_parent" android:layout_height="wrap_content"><LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+<include android:id="@+id/timerRow" layout="@layout/row" />
+<include android:id="@+id/practiceRow" layout="@layout/row" />
+</LinearLayout></com.google.android.material.card.MaterialCardView> </LinearLayout></androidx.core.widget.NestedScrollView>

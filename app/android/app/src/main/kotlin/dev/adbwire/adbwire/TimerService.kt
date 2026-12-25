@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import dev.adbwire.adbwire.Models.*
 
 /** Bounded lifecycle test only. This service never opens a network connection. */
 class TimerService : Service() {
@@ -16,15 +17,15 @@ class TimerService : Service() {
         private const val CHANNEL = "runtime-test"
         private const val STOP = "dev.adbwire.adbwire.STOP_TIMER"
 
-        // Pigeon handlers and Android lifecycle callbacks run on the main thread.
+        // UI calls and Android lifecycle callbacks run on the main thread.
         // Keep only value state here, never the Activity or the Service.
         private var state = TimerSnapshot(TimerPhase.STOPPED, TimerReason.NONE, 0)
 
         fun snapshot(): TimerSnapshot {
             if (state.phase != TimerPhase.RUNNING) return state
             val ticks = NativeCore.timerTicks()
-            return if (ticks >= 0) state.copy(ticks = ticks)
-            else state.copy(reason = TimerReason.NATIVE_FAILURE)
+            return if (ticks >= 0) TimerSnapshot(state.phase, state.reason, ticks)
+            else TimerSnapshot(state.phase, TimerReason.NATIVE_FAILURE, state.ticks)
         }
 
         private fun failed(reason: TimerReason) {
@@ -47,9 +48,9 @@ class TimerService : Service() {
 
         fun requestStop(context: Context) {
             if (state.phase != TimerPhase.RUNNING) return
-            state = snapshot().copy(phase = TimerPhase.STOPPING, reason = TimerReason.APP_STOP)
+            state = TimerSnapshot(TimerPhase.STOPPING, TimerReason.APP_STOP, snapshot().ticks)
             if (!context.stopService(Intent(context, TimerService::class.java))) {
-                state = state.copy(phase = TimerPhase.STOPPED)
+                state = TimerSnapshot(TimerPhase.STOPPED, state.reason, state.ticks)
             }
         }
 
@@ -69,7 +70,7 @@ class TimerService : Service() {
 
     private fun finish(reason: TimerReason) {
         if (running && state.phase == TimerPhase.RUNNING) {
-            state = snapshot().copy(phase = TimerPhase.STOPPING, reason = reason)
+            state = TimerSnapshot(TimerPhase.STOPPING, reason, snapshot().ticks)
         }
         stopSelf()
     }
@@ -128,7 +129,7 @@ class TimerService : Service() {
             val last = snapshot()
             NativeCore.stopTimer()
             val reason = if (last.reason == TimerReason.NONE) TimerReason.SYSTEM_STOP else last.reason
-            state = last.copy(phase = TimerPhase.STOPPED, reason = reason)
+            state = TimerSnapshot(TimerPhase.STOPPED, reason, last.ticks)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()

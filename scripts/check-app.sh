@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
+# Host-only app checks. No native build, APK installation or device access.
 set -eu
 cd "$(dirname "$0")/.."
 source scripts/env.sh
-cd app
-flutter pub get
-dart run pigeon --input pigeons/discovery.dart
-# Pigeon output does not necessarily match the SDK formatter.
-dart format lib/discovery.g.dart
-dart format --output=none --set-exit-if-changed lib/*.dart test pigeons
-flutter analyze --no-pub
-flutter test --no-pub
+cd app/android
+./gradlew --console=plain :app:testDebugUnitTest :app:lintDebug
