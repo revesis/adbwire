@@ -435,3 +435,42 @@ async fn control_heartbeat_keeps_control_alive_then_missing_heartbeat_closes() {
     serve_task.abort();
     let _ = serve_task.await;
 }
+
+#[tokio::test]
+async fn control_without_heartbeat_closes_after_timeout() {
+    let fixture = Fixture::new();
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fixture.relay_endpoint(),
+        fixture.registry.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_heartbeat_timeout(Duration::from_millis(120));
+    let address = relay.local_addr().unwrap();
+    let serve_task = tokio::spawn(relay.serve());
+
+    let device_outer = outer_endpoint(&fixture, &fixture.device_member);
+    let stream = TcpStream::connect(address).await.unwrap();
+    let mut outer = device_outer.connect_async(stream).await.unwrap();
+    WireRequest::Control(fixture.device_id)
+        .write_to_async(&mut outer)
+        .await
+        .unwrap();
+    outer.flush().await.unwrap();
+    let mut ack = [0u8; 10];
+    timeout(Duration::from_secs(2), outer.read_exact(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack, [0u8; 10]);
+
+    let mut probe = [0u8; 1];
+    let closed = timeout(Duration::from_secs(2), outer.read(&mut probe))
+        .await
+        .expect("control stayed open without any heartbeat");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    serve_task.abort();
+    let _ = serve_task.await;
+}

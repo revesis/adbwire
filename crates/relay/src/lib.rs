@@ -269,7 +269,6 @@ async fn handle_leg(
                 };
                 let mut channel = channel;
                 let mut heartbeat = [0u8; 1];
-                let mut heartbeat_seen = false;
                 let mut last_heartbeat = std::time::Instant::now();
                 let poll = (heartbeat_timeout / 4)
                     .max(Duration::from_millis(10))
@@ -300,12 +299,11 @@ async fn handle_leg(
                         result = channel.read(&mut heartbeat) => match result {
                             Ok(0) | Err(_) => break,
                             Ok(_) if heartbeat[0] == CONTROL_HEARTBEAT => {
-                                heartbeat_seen = true;
                                 last_heartbeat = std::time::Instant::now();
                             }
                             Ok(_) => break,
                         },
-                        _ = heartbeat_timer.tick(), if heartbeat_seen => {
+                        _ = heartbeat_timer.tick() => {
                             if last_heartbeat.elapsed() > heartbeat_timeout {
                                 break;
                             }
